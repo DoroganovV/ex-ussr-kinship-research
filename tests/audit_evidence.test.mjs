@@ -9,8 +9,8 @@ import { artifactGroups, hasDirectRecord, readReportHtml } from '../scripts/audi
 import { dictReader, writeCsv } from '../scripts/py_compat.mjs';
 import { initCase, runScript, tempDir } from './helpers.mjs';
 
-const CLI_SCRIPTS = ['audit_evidence.mjs', 'build_pdf.mjs', 'familysearch.mjs', 'gwar.mjs',
-  'hash_artifact.mjs', 'init_case.mjs', 'register_search.mjs'];
+const CLI_SCRIPTS = ['audit_evidence.mjs', 'build_pdf.mjs', 'check_gedcom.mjs', 'familysearch.mjs', 'gwar.mjs',
+  'hash_artifact.mjs', 'htr_search.mjs', 'init_case.mjs', 'register_search.mjs', 'kinship_charts.mjs', 'table_index.mjs'];
 
 const artifact = ({ id, group, claims }) => `${id},,title,url,,,,,,,P-0001,,,,direct,image-of-original,${group},clear,,,${claims},,`;
 const claim = ({ id, artifacts, groups, status }) => `${id},text,P-0001,birth,${artifacts},${groups},,${status},moderate,rationale,`;
