@@ -33,7 +33,7 @@ export function splitIds(value) {
   return value.replaceAll(',', ';').split(';').map((part) => pyStrip(part)).filter(Boolean);
 }
 
-function readCsv(file, required) {
+export function readCsv(file, required) {
   const name = path.basename(file);
   const errors = [];
   let reader;
@@ -69,7 +69,7 @@ function count(values) {
   return counts;
 }
 
-function duplicateIds(rows, name) {
+export function duplicateIds(rows, name) {
   const ids = rows.map((row) => field(row, name)).filter(Boolean);
   return sortedStrings([...count(ids)].filter(([, total]) => total > 1).map(([id]) => id));
 }
