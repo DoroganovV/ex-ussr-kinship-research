@@ -177,19 +177,22 @@ export function placeKey(name) {
   return key.replace(/[^a-zа-яіїєґăâîșțş]/g, '');
 }
 
-export function similarity(rawLeft, rawRight) {
-  const left = placeKey(rawLeft);
-  const right = placeKey(rawRight);
+export function nameKey(name) {
+  return [...name.normalize('NFC').toLowerCase().replaceAll('ё', 'е')].filter((char) => /\p{L}/u.test(char)).join('');
+}
+
+export function similarity(rawLeft, rawRight, key = placeKey, vowels = 'аеиоуыэюяіїєйăâîьъ') {
+  const left = key(rawLeft);
+  const right = key(rawRight);
   if (!left || !right) return 0;
-  const skeleton = [left, right].map((value) => value.replace(/[аеиоуыэюяіїєйăâîьъ]/g, ''));
+  const skeleton = [left, right].map((value) => [...value].filter((char) => !vowels.includes(char)).join(''));
   const scores = [ratio(left, right)];
   if (skeleton.every(Boolean)) scores.push(ratio(skeleton[0], skeleton[1]));
   return pyRound2(Math.max(...scores));
 }
 
-// Группирует написания сохранённых карточек по губернии, уезду и волости; без сети.
-export function places(states, rawTarget = null) {
-  const target = rawTarget ?? null;
+// Объединяет карточки сохранённых выдач search/volost по полному ключу; расходящиеся снимки отклоняются.
+export function savedCards(states) {
   const cards = new Map();
   const inputs = [];
   for (const [name, state] of states) {
@@ -204,13 +207,20 @@ export function places(states, rawTarget = null) {
         throw new SourceError(`${name}: карточка GWAR без ID или исходных полей.`);
       }
       const key = hitKey(hit);
-      if (cards.has(key) && !isDeepStrictEqual(cards.get(key), hit)) {
+      if (cards.has(key) && !isDeepStrictEqual(cards.get(key)._source, hit._source)) {
         throw new SourceError(`${name}: версии одной карточки GWAR различаются; сравните исходные файлы.`);
       }
-      cards.set(key, hit);
+      if (!cards.has(key)) cards.set(key, hit);
     }
   }
   if (!inputs.length) throw new SourceError('Укажите хотя бы одну сохранённую выдачу GWAR.');
+  return { cards, inputs };
+}
+
+// Группирует написания сохранённых карточек по губернии, уезду и волости; без сети.
+export function places(states, rawTarget = null) {
+  const target = rawTarget ?? null;
+  const { cards, inputs } = savedCards(states);
   const groups = new Map();
   for (const hit of cards.values()) {
     const parts = placeParts(hit._source);
@@ -242,6 +252,49 @@ export function places(states, rawTarget = null) {
   };
 }
 
+const SURNAME_CONTEXT = ['first_name', 'middle_name', 'birth_place', 'birth_place_volost', 'birth_place_uezd', 'birth_place_gubernia'];
+
+// Группирует написания фамилий сохранённых карточек и ранжирует их по сходству с целью; без сети.
+export function surnames(states, rawTarget = null) {
+  const target = rawTarget ?? null;
+  const { cards, inputs } = savedCards(states);
+  const spellings = new Map();
+  for (const [key, hit] of cards) {
+    const source = hit._source;
+    const written = textOf(source, 'last_name');
+    const card = { card_id: hit._id, card_key: key };
+    for (const field of SURNAME_CONTEXT) if (truthy(get(source, field))) card[field] = source[field];
+    const spelling = pyStrip(written) ? written : '';
+    if (!spellings.has(spelling)) spellings.set(spelling, []);
+    spellings.get(spelling).push(card);
+  }
+  const items = [...spellings].map(([written, rows]) => ({ as_written: written, cards: rows.length, card_context: rows }));
+  const targetKey = target ? nameKey(target) : '';
+  if (targetKey) {
+    for (const item of items) item.similarity = similarity(target, item.as_written, nameKey, 'аеиоуыэюяіїєйăâîьъaeiouy');
+  }
+  const differs = (item) => Boolean(targetKey) && nameKey(item.as_written) !== targetKey;
+  items.sort((a, b) => Number(!a.as_written) - Number(!b.as_written)
+    || (b.similarity ?? 0) - (a.similarity ?? 0)
+    || Number(differs(a)) - Number(differs(b))
+    || b.cards - a.cards || compareStrings(a.as_written, b.as_written));
+  return {
+    source: 'gwar-surnames', captured_at: timestamp(), target, inputs, cards: cards.size, surnames: items,
+    coverage: { complete: inputs.every((item) => item.complete), scope: 'surname-spellings-in-saved-cards-not-kinship' },
+  };
+}
+
+// Path.samefile: тот же файл и через жёсткую ссылку.
+function sameFile(left, right) {
+  if (samePath(left, right)) return true;
+  try {
+    const [a, b] = [fs.statSync(left), fs.statSync(right)];
+    return a.dev === b.dev && a.ino === b.ino && a.ino !== 0;
+  } catch {
+    return false;
+  }
+}
+
 function positive(value) {
   if (!/^\s*[+-]?\d+(?:_\d+)*\s*$/.test(value)) throw new Error(`invalid positive value: ${value}`);
   const number = parseInt(value.replaceAll('_', ''), 10);
@@ -271,6 +324,10 @@ function parser() {
   spellings.addArgument({ flag: '--input', nargs: '+', required: true, help: 'JSON-выдачи search/volost' });
   spellings.addArgument({ flag: '--target', help: 'Неопознанное название, с которым сравнить написания' });
   spellings.addArgument({ flag: '--out', help: 'JSON вне папки навыка; без него вывод в консоль' });
+  const names = root.addParser('surnames', { help: 'Сравнить написания фамилий в сохранённых выдачах (без сети)' });
+  names.addArgument({ flag: '--input', nargs: '+', required: true, help: 'JSON-выдачи search/volost' });
+  names.addArgument({ flag: '--target', help: 'Фамилия, с которой сравнить написания' });
+  names.addArgument({ flag: '--out', help: 'JSON вне папки навыка; без него вывод в консоль' });
   const page = root.addParser('page', { help: 'Найти скан и координаты строк по pages_id' });
   page.addArgument({ flag: '--pages', nargs: '+', type: positive, required: true });
   page.addArgument({ flag: '--out', required: true });
@@ -280,12 +337,14 @@ function parser() {
 export async function main(argv, { sourceClient: makeClient = sourceClient, stdout, stderr = (text) => process.stderr.write(text) } = {}) {
   const args = parser().parse(argv);
   try {
-    if (args.command === 'places') {
-      if (args.out && args.input.some((name) => samePath(resolvePath(name), resolvePath(args.out)))) {
+    if (args.command === 'places' || args.command === 'surnames') {
+      const out = args.out ? outsideSkill(args.out) : null;
+      if (out && args.input.some((name) => sameFile(resolvePath(name), out))) {
         throw new SourceError('Выходной файл не должен заменять исходную выдачу GWAR.');
       }
-      const result = places(args.input.map((name) => [name, readJson(name)]), args.target);
-      outputJson(result, args.out ? outsideSkill(args.out) : null, stdout);
+      const compare = args.command === 'places' ? places : surnames;
+      const result = compare(args.input.map((name) => [name, readJson(name)]), args.target);
+      outputJson(result, out, stdout);
       return result.coverage.complete ? 0 : 1;
     }
     const file = outsideSkill(args.out);

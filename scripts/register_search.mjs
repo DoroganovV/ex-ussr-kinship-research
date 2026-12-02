@@ -13,6 +13,7 @@ import {
 import {
   SourceError, atomicBytes, expandUser, fingerprint, outputJson, outsideSkill, resolvePath, stateLock, timestamp,
 } from './research_common.mjs';
+import { sha256File } from './hash_artifact.mjs';
 
 export function readRegister(file, idField) {
   const name = path.basename(file);
@@ -32,12 +33,15 @@ export function saveRegister(file, fields, rows) {
   atomicBytes(file, Buffer.from(writeCsv(fields, rows), 'utf8'));
 }
 
-function nextId(rows, field, prefix) {
-  const numbers = rows.flatMap((row) => {
+// Ширина номера берётся из реестра: в деле могут быть A-001…A-242 (3 знака),
+// в шаблоне навыка — A-0001 (4 знака). Новый ID продолжает местную нумерацию.
+export function nextId(rows, field, prefix) {
+  const digits = rows.flatMap((row) => {
     const value = row[field];
-    return value.startsWith(prefix) && /^[0-9]+$/.test(value.slice(prefix.length)) ? [parseInt(value.slice(prefix.length), 10)] : [];
+    return value.startsWith(prefix) && /^[0-9]+$/.test(value.slice(prefix.length)) ? [value.slice(prefix.length)] : [];
   });
-  return prefix + String(Math.max(0, ...numbers) + 1).padStart(4, '0');
+  const width = digits.length ? Math.max(...digits.map((value) => value.length)) : 4;
+  return prefix + String(Math.max(0, ...digits.map((value) => parseInt(value, 10))) + 1).padStart(width, '0');
 }
 
 const encode = (value) => dumps(value, { sortKeys: true });
@@ -106,9 +110,49 @@ export function gwarItems(data) {
   });
 }
 
-const MANUAL_TEXT_FIELDS = ['source_url_or_path', 'repository_or_archive', 'archival_reference', 'record_date',
-  'place_as_written', 'names_as_written', 'language_script', 'summary'];
+const MANUAL_TEXT_FIELDS = ['source_url_or_path', 'source_url', 'local_path', 'repository_or_archive',
+  'archival_reference', 'record_date', 'place_as_written', 'names_as_written',
+  'language_script', 'summary', 'independence_group', 'source_type', 'legibility',
+  'person_ids'];
 const MANUAL_ITEM_KEYS = new Set(['id', 'source_title', 'snapshot', ...MANUAL_TEXT_FIELDS]);
+
+// Хеш указанной копии: относительный путь считается от корня дела.
+// Не подменять отсутствующую копию одноимённым файлом в другом каталоге
+// или хешем снапшота. Пустой результат оставляет проверку копии открытой.
+export function localCopyHash(kase, locator) {
+  try {
+    if (locator.includes('\0')) return '';
+    let file = expandUser(locator);
+    if (!path.isAbsolute(file)) file = path.join(kase, file);
+    return isFile(file) ? sha256File(file) : '';
+  } catch {
+    return '';
+  }
+}
+
+// Распознаёт синтаксис URL, не принимая букву диска или имя файла с двоеточием за схему.
+export function isUrlLocator(locator) {
+  if (/^[A-Za-z]:/.test(locator)) return false;
+  return /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(locator);
+}
+
+// Разложить локатор по колонкам конкретного реестра.
+// Дело может хранить внешнюю ссылку и локальную копию раздельно
+// (source_url/local_path) или одной колонкой (source_url_or_path).
+// Скрипт подстраивается под шапку реестра, а не диктует её.
+export function locatorValues(item, snapshot, fields) {
+  const combined = pyStrip(item.source_url_or_path || '');
+  const combinedIsUrl = isUrlLocator(combined);
+  const explicitUrl = pyStrip(item.source_url || '');
+  const url = explicitUrl || (combinedIsUrl ? combined : '');
+  const local = pyStrip(item.local_path || '') || (!combinedIsUrl ? combined : '');
+  const fallback = String(snapshot); // Публичной ссылки нет — остаётся путь к снапшоту.
+  const values = {};
+  if (fields.includes('source_url')) values.source_url = url;
+  if (fields.includes('local_path')) values.local_path = local || (url ? '' : fallback);
+  if (fields.includes('source_url_or_path')) values.source_url_or_path = explicitUrl || combined || local || fallback;
+  return values;
+}
 
 // Проверяет описанный вручную поиск и приводит его к той же форме, что fsItems и gwarItems.
 function manualItems(data) {
@@ -220,16 +264,25 @@ export async function register(rawCase, inputPath, goal, { saveRegister: save = 
       const artifactId = nextId(artifacts, 'artifact_id', 'A-');
       const row = Object.create(null);
       for (const field of artifactFields) row[field] = Object.hasOwn(item, field) ? item[field] : '';
+      const locators = locatorValues(item, snapshot, artifactFields);
+      let local = locators.local_path ?? '';
+      const combined = locators.source_url_or_path ?? '';
+      if (!local && combined && !pyStrip(item.source_url || '') && !isUrlLocator(combined)) local = combined;
+      // Хеш относится к сохраняемому локатору копии; у URL без колонки
+      // локальной копии сохраняется прежний хеш снапшота.
+      const digest = local ? localCopyHash(kase, local) : sha256(content);
+      const hashNote = digest ? (local ? `; sha256_of=${local}` : '; sha256_of=snapshot') : '; local_copy_hash=unavailable';
       Object.assign(row, {
         artifact_id: artifactId, captured_at: item.captured_at || timestamp(),
-        source_url_or_path: item.source_url_or_path || snapshot,
-        source_type: source === 'manual' ? 'unknown' : 'index',
+        ...locators,
+        source_type: item.source_type || (source === 'manual' ? 'unknown' : 'index'),
         originality: source === 'manual' ? 'unknown' : 'index',
         directness: 'lead-only', status: 'lead-only',
         provenance_level: source === 'manual' ? 'Ручная заметка; происхождение первоисточника не проверено' : 'источник индекса установлен; оригинал не проверен',
-        access_notes: `${marker}; snapshot=${path.relative(kase, snapshot)}`,
-        sha256: sha256(content),
-        reliability_notes: 'Совпадение — кандидат. Независимость не установлена; назначьте группу исходного документа после проверки.'
+        access_notes: `${marker}; snapshot=${path.relative(kase, snapshot)}${hashNote}`,
+        sha256: digest,
+        reliability_notes: 'Совпадение — кандидат. Происхождение и группу исходного документа проверить по источнику.'
+          + (local && !digest ? ' Локальная копия недоступна для хеширования; её sha256 не установлен, снимок заметки сохранён отдельно.' : '')
           + (item.captured_at ? '' : ' Дата исходного получения неизвестна; captured_at — дата регистрации.'),
       });
       artifacts.push(row);

@@ -8,7 +8,9 @@ import { describe, test } from 'node:test';
 import { browserImport, compilePatterns } from '../scripts/familysearch.mjs';
 import * as gwar from '../scripts/gwar.mjs';
 import { dictReader } from '../scripts/py_compat.mjs';
-import { gwarItems, readRegister, register, saveRegister } from '../scripts/register_search.mjs';
+import {
+  gwarItems, isUrlLocator, localCopyHash, locatorValues, nextId, readRegister, register, saveRegister,
+} from '../scripts/register_search.mjs';
 import {
   HttpError, SourceClient, SourceError, outsideSkill, redirectRequest, saveJson, stateLock, timestamp,
 } from '../scripts/research_common.mjs';
@@ -142,15 +144,70 @@ describe('GwarTests', () => {
     assert.throws(() => gwar.places([]), SourceError);
   });
 
-  test('test_places_never_overwrite_an_input_or_contact_the_site', async (t) => {
+  test('test_offline_comparisons_never_overwrite_an_input_or_contact_the_site', async (t) => {
+    for (const command of ['places', 'surnames']) {
+      const directory = tempDir(t);
+      const source = path.join(directory, 'source.json');
+      saveJson(source, { source: 'gwar', hits: [hit(1)], coverage: { complete: true } });
+      const original = fs.readFileSync(source);
+      const deps = { ...captureIo(), sourceClient: () => assert.fail('offline command') };
+      assert.equal(await gwar.main([command, '--input', source, '--out', source], deps), 1);
+      assert.deepEqual(fs.readFileSync(source), original);
+      assert.equal(await gwar.main([command, '--input', source, '--out', path.join(directory, 'out.json')], deps), 0);
+      for (const aliasName of ['symlink.json', 'hardlink.json']) {
+        const alias = path.join(directory, aliasName);
+        try {
+          if (aliasName === 'symlink.json') fs.symlinkSync(source, alias);
+          else fs.linkSync(source, alias);
+        } catch (error) {
+          // Символические ссылки в Windows требуют режима разработчика.
+          if (error.code === 'EPERM') continue;
+          throw error;
+        }
+        assert.equal(await gwar.main([command, '--input', source, '--out', alias], deps), 1, `${command} ${aliasName}`);
+      }
+      assert.deepEqual(fs.readFileSync(source), original);
+    }
+  });
+
+  test('test_surnames_rank_spellings_by_target_and_keep_card_context', () => {
+    const card = (number, surname, given = '', kind = 'chelovek_donesenie', fields = {}) => ({
+      _index: 'gwar', _type: kind, _id: String(number), _source: { last_name: surname, first_name: given, ...fields },
+    });
+    const complete = { coverage: { complete: true }, hits: [
+      card(1, 'Тестенко', 'Иван', undefined, { middle_name: 'Первый', birth_place: 'Условное село' }),
+      card(1, 'Тестенко', 'Пётр', 'chelovek_gospital', { birth_place_volost: 'Условная волость' }),
+      card(2, 'Тэстенко', 'Пётр'), card(3, 'Дестенко'), card(4, 'Условный'), card(5, '')] };
+    const partial = { coverage: { complete: false }, hits: [{ ...card(2, 'Тэстенко', 'Пётр'), _score: 4 }] };
+    const result = gwar.surnames([['volost.json', complete], ['person.json', partial]], 'Тестенко');
+    assert.deepEqual(result.surnames.map((item) => item.as_written), ['Тестенко', 'Тэстенко', 'Дестенко', 'Условный', '']);
+    const [first] = result.surnames;
+    assert.equal(first.cards, 2);
+    const contexts = Object.fromEntries(first.card_context.map((row) => [row.card_key, row]));
+    assert.deepEqual(contexts, {
+      'gwar|chelovek_donesenie|1': { card_id: '1', card_key: 'gwar|chelovek_donesenie|1',
+        first_name: 'Иван', middle_name: 'Первый', birth_place: 'Условное село' },
+      'gwar|chelovek_gospital|1': { card_id: '1', card_key: 'gwar|chelovek_gospital|1',
+        first_name: 'Пётр', birth_place_volost: 'Условная волость' },
+    });
+    assert.equal(result.surnames[1].cards, 1);
+    assert.equal(result.surnames[1].similarity, 1);
+    assert.ok(result.surnames[2].similarity > result.surnames[3].similarity);
+    assert.equal(result.coverage.complete, false);
+    assert.equal(result.coverage.scope, 'surname-spellings-in-saved-cards-not-kinship');
+    assert.throws(() => gwar.surnames([['other.json', { rows: [] }]]), SourceError);
+  });
+
+  test('test_surnames_cli_writes_partial_result_and_returns_one', async (t) => {
     const directory = tempDir(t);
-    const source = path.join(directory, 'source.json');
-    saveJson(source, { source: 'gwar', hits: [hit(1)], coverage: { complete: true } });
-    const original = fs.readFileSync(source);
+    const source = path.join(directory, 'partial.json');
+    const output = path.join(directory, 'out.json');
+    saveJson(source, { source: 'gwar', hits: [hit(1)], coverage: { complete: false } });
     const deps = { ...captureIo(), sourceClient: () => assert.fail('offline command') };
-    assert.equal(await gwar.main(['places', '--input', source, '--out', source], deps), 1);
-    assert.deepEqual(fs.readFileSync(source), original);
-    assert.equal(await gwar.main(['places', '--input', source, '--out', path.join(directory, 'places.json')], deps), 0);
+    assert.equal(await gwar.main(['surnames', '--input', source, '--out', output], deps), 1);
+    const result = JSON.parse(fs.readFileSync(output, 'utf8'));
+    assert.equal(result.coverage.complete, false);
+    assert.equal(result.cards, 1);
   });
 });
 
@@ -521,5 +578,125 @@ describe('HttpAndCliTests', () => {
       await assert.rejects(stateLock(file, async () => assert.fail('concurrent writer')), SourceError);
     });
     assert.ok(!fs.existsSync(file));
+  });
+});
+
+// --- Перенесено из 1.37–1.61.0: раздельные локаторы, ширина ID, хеш локальной копии ---
+describe('RegistrationLocatorTests', () => {
+  const sha = (content) => createHash('sha256').update(content).digest('hex');
+  const splitColumns = (c) => {
+    const register = c.file('artifact-register.csv');
+    fs.writeFileSync(register, fs.readFileSync(register, 'utf8').replace('source_url_or_path', 'source_url,local_path'), 'utf8');
+  };
+
+  test('test_register_adapts_to_split_locator_columns', async (t) => {
+    const c = registrationCase(t);
+    splitColumns(c);
+    const copy = c.file(path.join('sources', 'extract.txt'));
+    fs.mkdirSync(path.dirname(copy), { recursive: true });
+    fs.writeFileSync(copy, 'Иванов Пётр, мещанин\n', 'utf8');
+    const data = c.manualInput({ items: [
+      { id: 'page-1', source_title: 'Выписка', source_url: 'https://example.org/book', local_path: 'sources/extract.txt',
+        names_as_written: 'Иванов Пётр', independence_group: 'book-1900', snapshot: { line: 'Иванов Пётр' } },
+      { id: 'page-2', source_title: 'Заметка без ссылки', names_as_written: 'Иванова Анна', snapshot: { line: 'Иванова Анна' } }] });
+    const report = await c.registerManual(data);
+    assert.equal(report.added_artifacts, 2);
+    const [artifact, note] = c.rows('artifact-register.csv');
+    assert.equal(artifact.source_url, 'https://example.org/book');
+    assert.equal(artifact.local_path, 'sources/extract.txt');
+    assert.equal(artifact.independence_group, 'book-1900');
+    assert.equal(artifact.sha256, sha(fs.readFileSync(copy)));
+    assert.ok(!('source_url_or_path' in artifact));
+    assert.equal(note.source_url, '');
+    assert.equal(path.dirname(note.local_path).toLowerCase(), c.file(path.join('sources', 'manual')).toLowerCase());
+    assert.equal(note.sha256, sha(fs.readFileSync(note.local_path)));
+    assert.equal((await c.registerManual(data)).added_artifacts, 0);
+    const audit = runScript('audit_evidence.mjs', ['--case-dir', c.kase, '--json']);
+    assert.equal(audit.status, 0, audit.stdout + audit.stderr);
+  });
+
+  test('test_next_id_keeps_case_number_width', () => {
+    assert.equal(nextId([{ artifact_id: 'A-001' }, { artifact_id: 'A-242' }], 'artifact_id', 'A-'), 'A-243');
+    assert.equal(nextId([], 'artifact_id', 'A-'), 'A-0001');
+    assert.equal(nextId([{ artifact_id: 'A-999' }], 'artifact_id', 'A-'), 'A-1000');
+    assert.equal(nextId([{ search_id: 'S-009' }], 'search_id', 'S-'), 'S-010');
+  });
+
+  test('test_split_register_classifies_combined_local_path_and_streams_hash', async (t) => {
+    const c = registrationCase(t);
+    splitColumns(c);
+    const content = Buffer.from('synthetic local source\n'.repeat(100));
+    fs.writeFileSync(c.file('extract.txt'), content);
+    await c.registerManual(c.manualInput({ items: [{ id: 'local', source_title: 'Synthetic extract', source_url_or_path: 'extract.txt' }] }));
+    const [row] = c.rows('artifact-register.csv');
+    assert.equal(row.source_url, '');
+    assert.equal(row.local_path, 'extract.txt');
+    assert.equal(row.sha256, sha(content));
+    assert.equal(row.directness, 'lead-only');
+  });
+
+  test('test_missing_local_copy_keeps_unknown_hash_without_parent_guess', async (t) => {
+    const c = registrationCase(t);
+    splitColumns(c);
+    fs.writeFileSync(path.join(path.dirname(c.kase), 'missing.txt'), 'unrelated parent file', 'utf8');
+    const item = { id: 'missing', source_title: 'Unavailable copy', source_url: 'https://example.org/book', local_path: 'missing.txt' };
+    await c.registerManual(c.manualInput({ items: [item] }));
+    const [row] = c.rows('artifact-register.csv');
+    assert.equal(row.local_path, 'missing.txt');
+    assert.equal(row.sha256, '');
+    assert.ok(row.access_notes.includes('local_copy_hash=unavailable'));
+    assert.ok(c.snapshots('manual').length > 0);
+    assert.equal((await c.registerManual(c.manualInput({ items: [item] }))).added_artifacts, 0);
+  });
+
+  test('test_single_column_url_keeps_snapshot_hash', async (t) => {
+    const c = registrationCase(t);
+    fs.writeFileSync(c.file('extract.txt'), 'different from the snapshot', 'utf8');
+    const item = { id: 'url', source_title: 'Source URL', source_url_or_path: 'https://example.org/book', local_path: 'extract.txt' };
+    await c.registerManual(c.manualInput({ items: [item] }));
+    const [row] = c.rows('artifact-register.csv');
+    const [snapshot] = c.snapshots('manual');
+    assert.equal(row.source_url_or_path, item.source_url_or_path);
+    assert.equal(row.sha256, sha(fs.readFileSync(snapshot)));
+    assert.ok(row.access_notes.includes('sha256_of=snapshot'));
+  });
+
+  test('test_single_column_local_path_hashes_the_recorded_copy', async (t) => {
+    const c = registrationCase(t);
+    // В Windows двоеточие в имени файла открывает альтернативный поток NTFS.
+    const name = process.platform === 'win32' ? 'scan-page.txt' : 'scan:page.txt';
+    const copy = c.file(name);
+    fs.writeFileSync(copy, 'synthetic copy');
+    for (const [index, locator] of [name, copy].entries()) {
+      await c.registerManual(c.manualInput({ items: [{ id: `local-${index}`, source_title: 'Local source', source_url_or_path: locator }] }));
+      const row = c.rows('artifact-register.csv').at(-1);
+      assert.equal(row.source_url_or_path, locator);
+      assert.equal(row.sha256, sha(fs.readFileSync(copy)));
+    }
+  });
+
+  test('test_combined_locator_keeps_windows_and_colon_paths_local', () => {
+    for (const locator of ['C:\\scans\\page.jpg', 'C:/scans/page.jpg', 'scan:page.jpg']) {
+      assert.deepEqual(locatorValues({ source_url_or_path: locator }, 'snapshot.json', ['source_url', 'local_path']),
+        { source_url: '', local_path: locator }, locator);
+    }
+    assert.equal(isUrlLocator('https://example.org/scan'), true);
+    assert.deepEqual(locatorValues({ source_url: 'urn:synthetic:source' }, 'snapshot.json', ['source_url', 'local_path']),
+      { source_url: 'urn:synthetic:source', local_path: '' });
+  });
+
+  test('test_explicit_source_url_remains_authoritative_for_hash', async (t) => {
+    const c = registrationCase(t);
+    const item = { id: 'explicit', source_title: 'Explicit URI', source_url: 'urn:synthetic:source' };
+    await c.registerManual(c.manualInput({ items: [item] }));
+    const [row] = c.rows('artifact-register.csv');
+    const [snapshot] = c.snapshots('manual');
+    assert.equal(row.source_url_or_path, item.source_url);
+    assert.equal(row.sha256, sha(fs.readFileSync(snapshot)));
+  });
+
+  test('test_unresolved_home_keeps_local_copy_hash_unknown', (t) => {
+    const c = registrationCase(t);
+    assert.equal(localCopyHash(c.kase, '~unavailable/scan.jpg'), '');
   });
 });

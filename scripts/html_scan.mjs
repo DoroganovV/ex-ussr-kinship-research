@@ -46,15 +46,19 @@ function skipTo(source, marker, from) {
   return found < 0 ? source.length : found + marker.length;
 }
 
-export function scanHtml(source, { start, end, data }) {
+// Обратные вызовы получают смещение начала фрагмента в source последним аргументом.
+// unescape: false передаёт текст без раскрытия ссылок (как convert_charrefs=False).
+export function scanHtml(source, { start, end, data, unescape = true }) {
   let index = 0;
   let text = '';
+  let textStart = 0;
   const flush = () => {
-    if (text) data(unescapeHtml(text));
+    if (text) data(unescape ? unescapeHtml(text) : text, textStart);
     text = '';
   };
   while (index < source.length) {
     const open = source.indexOf('<', index);
+    if (!text) textStart = index;
     if (open < 0) {
       text += source.slice(index);
       break;
@@ -74,22 +78,23 @@ export function scanHtml(source, { start, end, data }) {
         continue;
       }
       flush();
-      start(parsed.tag, parsed.attrs, source.slice(index, stop));
+      const tagStart = index;
+      start(parsed.tag, parsed.attrs, source.slice(index, stop), tagStart);
       index = stop;
-      if (parsed.selfClosing) end(parsed.tag);
+      if (parsed.selfClosing) end(parsed.tag, tagStart);
       else if (RAW_TEXT_TAGS.has(parsed.tag)) {
         const closing = new RegExp(`</${parsed.tag}\\s*>`, 'gi');
         closing.lastIndex = index;
         const match = closing.exec(source);
         const raw = source.slice(index, match ? match.index : source.length);
-        if (raw) data(raw);
+        if (raw) data(raw, index);
         index = match ? match.index + match[0].length : source.length;
-        if (match) end(parsed.tag);
+        if (match) end(parsed.tag, match.index);
       }
     } else if (source.startsWith('</', index)) {
       const closing = /^<\/([a-zA-Z][^\t\n\r\f />\x00]*)/.exec(source.slice(index));
       flush();
-      if (closing) end(closing[1].toLowerCase());
+      if (closing) end(closing[1].toLowerCase(), index);
       index = skipTo(source, '>', index);
     } else if (source.startsWith('<!--', index)) {
       flush();

@@ -8,7 +8,7 @@ import { ArgumentParser, runMain } from './cli.mjs';
 import { dumps } from './py_compat.mjs';
 import { resolvePath, timestamp } from './research_common.mjs';
 
-function sha256File(file) {
+export function sha256File(file) {
   const digest = createHash('sha256');
   const buffer = Buffer.alloc(1024 * 1024);
   const fd = fs.openSync(file, 'r');

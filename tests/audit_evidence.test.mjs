@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { artifactGroups, hasDirectRecord } from '../scripts/audit_evidence.mjs';
+import { artifactGroups, hasDirectRecord, readReportHtml } from '../scripts/audit_evidence.mjs';
 import { dictReader, writeCsv } from '../scripts/py_compat.mjs';
 import { initCase, runScript, tempDir } from './helpers.mjs';
 
@@ -292,4 +292,144 @@ test('test_summary_counts_open_items', (t) => {
   const { summary } = c.audit();
   assert.deepEqual(summary.claims_by_status, { hypothesis: 1 });
   assert.deepEqual(summary.report_markers, { неразборчиво: 1, предположительно: 1 });
+});
+
+// --- Перенесено из 1.37–1.61.0 ---
+
+test('test_multiple_source_groups_need_explanation_not_status_upgrade', (t) => {
+  const c = new AuditCase(t);
+  c.twoArtifacts();
+  c.append('claims-register.csv', claim({ id: 'C-0001', artifacts: 'A-0001;A-0002', groups: 'G1;G2', status: 'single-source' }));
+  // Один документ содержит номер награды, другой дату: вся связка не подтверждена дважды.
+  for (const [rationale, shouldWarn] of [
+    ['Номер награды виден на предмете; приказ подтверждает дату, но не номер.', false], ['', true], ['   ', true],
+  ]) {
+    c.updateRow('claims-register.csv', 'C-0001', { rationale });
+    const result = c.audit();
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.warnings.some((w) => w.startsWith('C-0001:')), shouldWarn, rationale);
+  }
+});
+
+test('test_direct_record_accepts_split_locator_columns', () => {
+  const base = { directness: 'direct', originality: 'original', provenance_level: 'documented' };
+  const one = (row) => hasDirectRecord(['A-0001'], new Map([['A-0001', { ...base, ...row }]]));
+  assert.equal(one({ source_url: 'https://example.org' }), true);
+  assert.equal(one({ local_path: 'sources/scan.jpg' }), true);
+  assert.equal(one({ source_url: ' ', local_path: '\t' }), false);
+});
+
+test('test_inline_status_and_confidence_drift_warns', (t) => {
+  const c = new AuditCase(t);
+  c.twoArtifacts();
+  c.append('claims-register.csv', claim({ id: 'C-0001', artifacts: 'A-0001', groups: '', status: 'single-source' }));
+  c.append('final-report.md', '',
+    'Вывод (C-0001, `corroborated`, moderate).',
+    'Ещё раз: C-0001 · single-source, high.',
+    'Верно: C-0001 · single-source, moderate.',
+    'История: C-0001; тогда hypothesis, теперь иначе.',
+    'Переход: (C-0001, `hypothesis` → `single-source`).');
+  const result = c.audit();
+  assert.deepEqual(result.errors, []);
+  const warnings = result.warnings.filter((w) => w.startsWith('final-report.md:'));
+  assert.equal(warnings.length, 2, JSON.stringify(warnings));
+  assert.ok(warnings[0].includes('статус corroborated, в реестре single-source'));
+  assert.ok(warnings[1].includes('уверенность high, в реестре moderate'));
+});
+
+test('test_html_report_ids_and_inline_statuses_are_checked', (t) => {
+  const c = new AuditCase(t);
+  c.twoArtifacts();
+  c.append('claims-register.csv', claim({ id: 'C-0001', artifacts: 'A-0001', groups: '', status: 'hypothesis' }));
+  fs.writeFileSync(path.join(c.case, 'report.html'),
+    "<html><head><style>.x::after { content: 'A-0099'; }</style></head><body>\n"
+    + '<p>Вывод <span class="tag ok">подтверждено</span> <code>C-0001 · corroborated, moderate</code></p>\n'
+    + '<p>См. [A-0077] и (C-0001, <code>hypothesis</code>, moderate).</p>\n'
+    + '<table><tr><td><code>P-0001</code></td><td>26</td></tr></table>\n'
+    + '<!-- черновик: C-0099 -->\n'
+    + '<a\n href="#x">многострочный тег</a>\n'
+    + '<table><tr><td>C-0001</td><td>текст</td>\n<td class="t"><span>corroborated (high)</span></td></tr></table>\n'
+    + '<p>Переход: C-0001, hypothesis → corroborated; (C-0001, <code>hypothesis</code> → corroborated).</p>\n'
+    + '</body></html>\n', 'utf8');
+  const { errors, warnings } = c.audit();
+  some(errors, (e) => e.includes('report.html: ссылка на A-0077'));
+  const diagnostics = [...errors, ...warnings];
+  for (const value of ['A-0099', 'P-000126', 'C-0099']) assert.ok(!diagnostics.some((e) => e.includes(value)), JSON.stringify(diagnostics));
+  some(warnings, (e) => e.startsWith('report.html:2: C-0001'));
+  some(warnings, (e) => e.startsWith('report.html:8: C-0001'));
+  assert.ok(!warnings.some((e) => e.startsWith('report.html:3:') || e.startsWith('report.html:10:')), JSON.stringify(warnings));
+});
+
+test('test_historical_inline_status_does_not_fail_default_audit', (t) => {
+  const c = new AuditCase(t);
+  c.twoArtifacts();
+  c.append('claims-register.csv', claim({ id: 'C-0001', artifacts: 'A-0001;A-0002', groups: '', status: 'corroborated' }));
+  c.append('final-report.md', 'История: ранее было (C-0001, hypothesis, moderate).');
+  const proc = runScript('audit_evidence.mjs', ['--case-dir', c.case, '--json']);
+  assert.equal(proc.status, 0, proc.stderr);
+  const result = JSON.parse(proc.stdout);
+  assert.deepEqual(result.errors, []);
+  some(result.warnings, (w) => w.includes('возможное расхождение'));
+});
+
+test('test_markdown_like_html_prose_is_not_a_hard_status_gate', (t) => {
+  const c = new AuditCase(t);
+  c.twoArtifacts();
+  c.append('claims-register.csv', claim({ id: 'C-0001', artifacts: 'A-0001', groups: '', status: 'single-source' }));
+  fs.writeFileSync(path.join(c.case, 'report.html'), '<p>Историческая цитата:</p><pre>| C-0001 | corroborated |</pre>', 'utf8');
+  assert.deepEqual(c.audit().errors, []);
+});
+
+test('test_html_attributes_and_entities_preserve_real_text_and_source_lines', () => {
+  const raw = '<p title="> C-0099">A-0001&#10; shown</p>\n'
+    + '<script>const secret = "C-0088";</script><!-- A-0077 -->\n'
+    + '<table><tr><td>C-0001</td><td title="> R-0099">HYPOTHESIS (HIGH)</td></tr></table>';
+  const parsed = readReportHtml(raw);
+  assert.equal(parsed.text.split('\n').length - 1, 2);
+  assert.ok(parsed.text.includes('A-0001'));
+  assert.ok(!['C-0099', 'C-0088', 'A-0077', 'R-0099'].some((value) => parsed.text.includes(value)));
+  assert.deepEqual(parsed.rows, [[3, ['C-0001', 'HYPOTHESIS (HIGH)']]]);
+});
+
+test('test_multiple_groups_on_one_artifact_report_the_source_of_the_error', (t) => {
+  const c = new AuditCase(t);
+  c.twoArtifacts();
+  c.updateRow('artifact-register.csv', 'A-0001', { independence_group: 'G1; G2, G3' });
+  c.append('claims-register.csv', claim({ id: 'C-0001', artifacts: 'A-0001', groups: 'g1;G2;G3;G9', status: 'corroborated' }));
+  c.append('relationship-register.csv', relation({ id: 'R-0001', claims: 'C-0001', artifacts: '', groups: 'G1;G9', status: 'corroborated' }));
+  const result = c.audit();
+  assert.equal(result.errors.length, 3, JSON.stringify(result.errors));
+  assert.ok(result.errors[0].includes('одну группу'));
+  assert.ok(result.errors.slice(1).every((error) => error.includes('G9')));
+  assert.equal(result.warnings.filter((warning) => warning.includes('групп: 0')).length, 2);
+});
+
+test('test_search_summary_lists_unlinked_artifacts_only_with_readable_search_log', (t) => {
+  const c = new AuditCase(t);
+  c.twoArtifacts();
+  c.append('claims-register.csv', claim({ id: 'C-0001', artifacts: 'A-0001;A-0002', groups: '', status: 'hypothesis' }));
+  c.append('search-log.csv', 'S-0001,,,,q,,,,found,A-0001,,,');
+  const result = c.audit();
+  assert.deepEqual(result.summary.artifacts_without_search_rows, ['A-0002']);
+  assert.ok(!result.errors.length && !result.warnings.length, JSON.stringify(result));
+  c.append('search-log.csv', 'S-0002,malformed');
+  assert.ok(!('artifacts_without_search_rows' in c.audit().summary));
+  fs.unlinkSync(path.join(c.case, 'search-log.csv'));
+  assert.ok(!('artifacts_without_search_rows' in c.audit().summary));
+});
+
+test('test_warns_for_unrecognised_nonempty_confidence', (t) => {
+  const c = new AuditCase(t);
+  c.append('claims-register.csv', claim({ id: 'C-0001', artifacts: '', groups: '', status: 'hypothesis' }));
+  c.append('relationship-register.csv', relation({ id: 'R-0001', claims: 'C-0001', artifacts: '', groups: '', status: 'hypothesis' }));
+  c.updateRow('claims-register.csv', 'C-0001', { confidence: 'medium-high' });
+  c.updateRow('relationship-register.csv', 'R-0001', { confidence: 'very low' });
+  const result = c.audit();
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.warnings.length, 2);
+  assert.ok(result.warnings[0].includes("C-0001: confidence 'medium-high'"));
+  assert.ok(result.warnings[1].includes("R-0001: confidence 'very low'"));
+  c.updateRow('claims-register.csv', 'C-0001', { confidence: '' });
+  c.updateRow('relationship-register.csv', 'R-0001', { confidence: 'high' });
+  assert.deepEqual(c.audit().warnings, []);
 });

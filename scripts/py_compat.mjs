@@ -53,6 +53,10 @@ export function pyStrip(text, chars = null) {
 
 export const pyLstrip = (text) => text.replace(LEADING_SPACE, '');
 
+// str.split() без аргументов: по пробельным символам Python, без пустых частей.
+const SPACE_RUN = new RegExp(`[${PY_SPACE}]+`);
+export const pySplit = (text) => text.split(SPACE_RUN).filter(Boolean);
+
 const CASEFOLD_SPECIAL = new Map([['ß', 'ss'], ['ẞ', 'ss'], ['ς', 'σ'], ['ſ', 's'], ['ﬀ', 'ff'], ['ﬁ', 'fi'],
   ['ﬂ', 'fl'], ['ﬃ', 'ffi'], ['ﬄ', 'ffl'], ['ﬅ', 'st'], ['ﬆ', 'st']]);
 
