@@ -99,7 +99,8 @@ export class ArgumentParser {
   parse(argv) {
     const result = {};
     for (const option of this.options) {
-      result[option.dest] = option.action === 'store_true' ? false : option.default ?? null;
+      if (option.action === 'append') result[option.dest] = option.default === undefined || option.default === null ? null : [...option.default];
+      else result[option.dest] = option.action === 'store_true' ? false : option.default ?? null;
     }
     const seen = new Set();
     const values = [];
@@ -130,6 +131,16 @@ export class ArgumentParser {
       if (option.action === 'store_true') {
         if (equals >= 0) this.error(`argument ${option.flag}: ignored explicit argument`);
         result[option.dest] = true;
+      } else if (option.action === 'append') {
+        // action="append": каждое повторение флага добавляет значение.
+        let text;
+        if (equals >= 0) text = token.slice(equals + 1);
+        else {
+          if (index >= argv.length || looksLikeOption(argv[index])) this.error(`argument ${option.flag}: expected one argument`);
+          text = argv[index];
+          index += 1;
+        }
+        result[option.dest] = [...(result[option.dest] ?? []), this.convert(option, text)];
       } else if (equals >= 0) {
         const value = this.convert(option, token.slice(equals + 1));
         result[option.dest] = option.nargs === '+' ? [value] : value;
