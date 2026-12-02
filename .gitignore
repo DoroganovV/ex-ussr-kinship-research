@@ -8,3 +8,4 @@ __pycache__/
 /cases/
 /kinship-cases/
 /scans/
+node_modules/
