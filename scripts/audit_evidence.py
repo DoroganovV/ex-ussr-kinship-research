@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import html
+from html.parser import HTMLParser
 import json
 import re
 import sys
@@ -44,6 +46,7 @@ REQUIRED_FILES = {
 }
 
 CORROBORATED = {"corroborated", "strongly-corroborated"}
+VALID_CONFIDENCE = {"", "low", "moderate", "high"}
 VALID_CLAIM_STATUSES = {
     "",
     "hypothesis",
@@ -98,11 +101,22 @@ def duplicate_ids(rows: Iterable[dict[str, str]], field: str) -> list[str]:
 
 def artifact_groups(artifact_ids: Iterable[str], artifact_by_id: dict[str, dict[str, str]]) -> set[str]:
     return {
-        artifact_by_id[artifact_id]["independence_group"].strip().casefold()
+        group.casefold()
         for artifact_id in artifact_ids
-        if artifact_id in artifact_by_id
-        and artifact_by_id[artifact_id].get("independence_group", "").strip()
+        if (group := artifact_by_id.get(artifact_id, {}).get("independence_group", "").strip())
+        and ";" not in group and "," not in group
     }
+
+
+def unbacked_declared_groups(
+    declared: str, valid: set[str], artifact_ids: Iterable[str],
+    malformed_artifact_groups: dict[str, set[str]],
+) -> list[str]:
+    already_reported = {
+        group for artifact_id in artifact_ids for group in malformed_artifact_groups.get(artifact_id, ())
+    }
+    return sorted(group for group in set(split_ids(declared))
+                  if group.casefold() not in valid and group.casefold() not in already_reported)
 
 
 def has_direct_record(artifact_ids: Iterable[str], artifact_by_id: dict[str, dict[str, str]]) -> bool:
@@ -119,7 +133,12 @@ def has_direct_record(artifact_ids: Iterable[str], artifact_by_id: dict[str, dic
             and row.get("originality", "").casefold()
             in {"original", "image-of-original", "official-extract"}
             and provenance not in {"", "unknown", "неизвестно", "не установлено"}
-            and (row.get("source_url_or_path", "").strip() or row.get("archival_reference", "").strip())
+            and (
+                row.get("source_url_or_path", "").strip()
+                or row.get("source_url", "").strip()
+                or row.get("local_path", "").strip()
+                or row.get("archival_reference", "").strip()
+            )
         ):
             return True
     return False
@@ -132,29 +151,182 @@ def id_prefix(value: str) -> str:
 
 REPORT_MARKERS = ("[неразборчиво]", "[предположительно")
 HEADING_RE = re.compile(r"^#{2,6}\s")
+# Статус и уверенность сразу после ID в тексте: «C-0007 · corroborated, high»,
+# «(C-0007, `hypothesis`, moderate)», «R-0003, single-source (low)».
+INLINE_STATUS_RE = re.compile(
+    r"(?<![\w-])([CR]-\d+)\s*[·,]\s*`?(strongly-corroborated|corroborated|single-source|hypothesis|contradicted|unresolved)"
+    r"(?![\w-])(?!`?\s*(?:→|->))`?"  # «hypothesis → corroborated» — описание перехода, не текущий статус
+    r"(?:\s*[,(]\s*`?(low|moderate|high)(?![\w-])`?)?",
+    re.IGNORECASE,
+)
+CELL_STATUS_RE = re.compile(
+    r"^`?(strongly-corroborated|corroborated|single-source|hypothesis|contradicted|unresolved)`?"
+    r"(?:\s*\(\s*(low|moderate|high)\s*\))?$",
+    re.IGNORECASE,
+)
+
+
+class ReportHTMLReader(HTMLParser):
+    """Read local report text and simple table cells; never evaluate HTML.
+
+    Keep physical source lines, excluding attributes, scripts, styles and comments.
+    Character references cannot introduce extra source-line numbers.
+    """
+
+    def __init__(self, raw: str):
+        super().__init__(convert_charrefs=False)
+        self.lines: list[list[str]] = [[] for _ in range(raw.count("\n") + 1)]
+        self.rows: list[tuple[int, list[str]]] = []
+        self.row_stack: list[dict] = []
+        self.table_depth = 0
+        self.skip = ""
+        self.feed(raw)
+        self.close()
+        while self.row_stack:
+            self.finish_row()
+
+    def emit(self, text: str):
+        if self.skip:
+            return
+        line = self.getpos()[0] - 1
+        for offset, part in enumerate(text.split("\n")):
+            self.lines[line + offset].append(part)
+        if self.row_stack and self.row_stack[-1]["cell"] is not None:
+            self.row_stack[-1]["cell"].append(text)
+
+    def finish_cell(self):
+        if self.row_stack and self.row_stack[-1]["cell"] is not None:
+            row = self.row_stack[-1]
+            row["cells"].append(" ".join("".join(row["cell"]).split()))
+            row["cell"] = None
+
+    def finish_row(self):
+        self.finish_cell()
+        row = self.row_stack.pop()
+        self.rows.append((row["line"], row["cells"]))
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip:
+            return
+        if tag in {"style", "script"}:
+            self.skip = tag
+            return
+        self.emit(" ")
+        if tag == "table":
+            self.table_depth += 1
+        elif tag == "tr":
+            if self.row_stack and self.row_stack[-1]["depth"] == self.table_depth:
+                self.finish_row()
+            self.row_stack.append({"line": self.getpos()[0], "depth": self.table_depth,
+                                   "cells": [], "cell": None})
+        elif tag in {"td", "th"} and self.row_stack:
+            self.finish_cell()
+            self.row_stack[-1]["cell"] = []
+
+    def handle_endtag(self, tag):
+        if self.skip:
+            if tag == self.skip:
+                self.skip = ""
+                self.emit(" ")
+            return
+        self.emit(" ")
+        if tag in {"td", "th"}:
+            self.finish_cell()
+        elif tag == "tr" and self.row_stack:
+            self.finish_row()
+        elif tag == "table":
+            while self.row_stack and self.row_stack[-1]["depth"] >= self.table_depth:
+                self.finish_row()
+            self.table_depth = max(0, self.table_depth - 1)
+
+    def handle_data(self, data):
+        self.emit(data)
+
+    def handle_entityref(self, name):
+        self.emit(html.unescape(f"&{name};").replace("\n", " ").replace("\r", " "))
+
+    def handle_charref(self, name):
+        try:
+            value = html.unescape(f"&#{name};")
+        except (ValueError, OverflowError):
+            value = f"&#{name};"
+        self.emit(value.replace("\n", " ").replace("\r", " "))
+
+    def text(self) -> str:
+        return "\n".join("".join(parts) for parts in self.lines)
+
+
+def status_difference(item_id, status, confidence, statuses, confidences):
+    expected = statuses[item_id].casefold()
+    if status.casefold() != expected:
+        return f"статус {status.casefold()}, в реестре {expected or 'пусто'}"
+    expected_confidence = confidences.get(item_id, "").casefold()
+    if confidence and expected_confidence and confidence.casefold() != expected_confidence:
+        return f"уверенность {confidence.casefold()}, в реестре {expected_confidence}"
+    return ""
+
+
+def audit_inline_statuses(text, statuses, confidences, name):
+    """Candidate mismatches only: nearby labels may describe history or a quote."""
+    warnings = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        for match in INLINE_STATUS_RE.finditer(line):
+            item_id, status, confidence = match.groups()
+            if item_id not in statuses:
+                continue
+            difference = status_difference(item_id, status, confidence, statuses, confidences)
+            if difference:
+                warnings.append(f"{name}:{number}: {item_id} — возможное расхождение: {difference}; "
+                                "проверьте контекст и актуальность")
+    return warnings
+
+
+def audit_html_tables(rows, statuses, confidences):
+    """Recognize common cells without claiming to understand every table layout."""
+    warnings = []
+    for number, cells in rows:
+        if not cells or cells[0] not in statuses:
+            continue
+        item_id = cells[0]
+        for cell in cells[1:]:
+            match = CELL_STATUS_RE.fullmatch(cell)
+            if not match:
+                continue
+            difference = status_difference(item_id, *match.groups(), statuses, confidences)
+            if difference:
+                warnings.append(f"report.html:{number}: {item_id} — возможное расхождение в таблице: "
+                                f"{difference}; проверьте контекст и актуальность")
+            break
+    return warnings
 
 
 def audit_report(
     text: str,
     known_ids: dict[str, set[str]],
     statuses: dict[str, str],
+    name: str = "final-report.md",
+    *, check_markdown: bool = True,
 ) -> tuple[list[str], dict[str, int]]:
     """Сверить ID и статусы итогового отчёта с реестрами.
 
     known_ids: префикс -> ID этого префикса из реестров. Стандартные префиксы
     проверяются и при пустых реестрах; плейсхолдеры (`A-....`) не содержат номера.
     statuses: ID утверждения или связи -> статус в реестре.
+    name: имя файла отчёта для сообщений.
+    check_markdown: отключён для видимого HTML-текста; его таблицы проверяются отдельно.
     """
     errors: list[str] = []
     for prefix, ids in sorted(known_ids.items()):
         pattern = re.compile(rf"(?<![\w-]){re.escape(prefix)}\d+(?!\w)")
         for cited in sorted(set(pattern.findall(text)) - ids):
-            errors.append(f"final-report.md: ссылка на {cited}, которого нет в реестрах")
+            errors.append(f"{name}: ссылка на {cited}, которого нет в реестрах")
 
     valid = VALID_CLAIM_STATUSES - {""}
     section_id = ""
     section_checked = False
     for number, line in enumerate(text.splitlines(), start=1):
+        if not check_markdown:
+            break
         stripped = line.strip()
         if HEADING_RE.match(stripped):
             words = re.findall(r"[\w-]+", stripped)
@@ -167,7 +339,7 @@ def audit_report(
             row_id, row_statuses = cells[0], [cell for cell in cells[1:] if cell in valid]
             if row_id in statuses and row_statuses and statuses[row_id] not in row_statuses:
                 errors.append(
-                    f"final-report.md:{number}: {row_id} — в отчёте {row_statuses[0]}, в реестре {statuses[row_id] or 'пусто'}"
+                    f"{name}:{number}: {row_id} — в отчёте {row_statuses[0]}, в реестре {statuses[row_id] or 'пусто'}"
                 )
             continue
         # Первое поле вида **Статус:** value в секции связи/утверждения.
@@ -176,7 +348,7 @@ def audit_report(
             section_checked = True
             if match.group(1) != statuses[section_id]:
                 errors.append(
-                    f"final-report.md:{number}: {section_id} — в отчёте {match.group(1)}, в реестре {statuses[section_id] or 'пусто'}"
+                    f"{name}:{number}: {section_id} — в отчёте {match.group(1)}, в реестре {statuses[section_id] or 'пусто'}"
                 )
 
     markers = {marker.strip("[]"): text.count(marker) for marker in REPORT_MARKERS}
@@ -240,9 +412,17 @@ def main() -> int:
     claim_by_id = {row["claim_id"]: row for row in claims if row.get("claim_id")}
     person_ids = {row["person_id"] for row in persons if row.get("person_id")}
 
+    malformed_artifact_groups: dict[str, set[str]] = {}
     for artifact_id, row in artifact_by_id.items():
-        if not row.get("independence_group", "").strip():
+        group = row.get("independence_group", "")
+        if not group:
             warnings.append(f"{artifact_id}: не указан independence_group")
+        elif ";" in group or "," in group:
+            malformed_artifact_groups[artifact_id] = {part.casefold() for part in split_ids(group)}
+            errors.append(
+                f"{artifact_id}: independence_group должен содержать одну группу; "
+                "разделите сводку разных исходных записей на артефакты"
+            )
         for person_id in split_ids(row.get("person_ids", "")):
             if person_id not in person_ids:
                 errors.append(f"{artifact_id}: неизвестный person_id {person_id}")
@@ -254,6 +434,9 @@ def main() -> int:
         status = row.get("status", "")
         if status not in VALID_CLAIM_STATUSES:
             warnings.append(f"{claim_id}: неизвестный статус {status!r}")
+        confidence = row.get("confidence", "")
+        if confidence not in VALID_CONFIDENCE:
+            warnings.append(f"{claim_id}: confidence {confidence!r} вне шкалы low/moderate/high")
         for person_id in split_ids(row.get("subject_person_ids", "")):
             if person_id not in person_ids:
                 errors.append(f"{claim_id}: неизвестный subject_person_id {person_id}")
@@ -264,11 +447,12 @@ def main() -> int:
                 errors.append(f"{claim_id}: неизвестный artifact_id {artifact_id}")
 
         groups = artifact_groups(referenced, artifact_by_id)
-        for group in sorted(set(split_ids(row.get("supporting_independence_groups", "")))):
-            if group.casefold() not in groups:
-                errors.append(
-                    f"{claim_id}: independence_group {group} заявлен, но ни один из artifact_ids к нему не относится"
-                )
+        for group in unbacked_declared_groups(
+            row.get("supporting_independence_groups", ""), groups, referenced, malformed_artifact_groups
+        ):
+            errors.append(
+                f"{claim_id}: independence_group {group} заявлен, но ни один из artifact_ids к нему не относится"
+            )
 
         if status in CORROBORATED and len(groups) < 2:
             warnings.append(
@@ -281,9 +465,10 @@ def main() -> int:
                 f"{claim_id}: статус {status}, но указаны противоречащие артефакты; "
                 "проверьте и объясните, разрешён ли существенный конфликт"
             )
-        if status == "single-source" and len(groups) > 1:
+        # Разные группы могут подтверждать разные части утверждения, а не две полные цепочки.
+        if status == "single-source" and len(groups) > 1 and not row.get("rationale", "").strip():
             warnings.append(
-                f"{claim_id}: несколько независимых групп, но статус всё ещё single-source; проверьте конфликт/полноту"
+                f"{claim_id}: несколько групп источников, но не обоснован статус single-source"
             )
         if status == "strongly-corroborated" and not has_direct_record(referenced, artifact_by_id):
             warnings.append(
@@ -296,6 +481,9 @@ def main() -> int:
         status = row.get("status", "")
         if status not in VALID_CLAIM_STATUSES:
             warnings.append(f"{relation_id}: неизвестный статус {status!r}")
+        confidence = row.get("confidence", "")
+        if confidence not in VALID_CONFIDENCE:
+            warnings.append(f"{relation_id}: confidence {confidence!r} вне шкалы low/moderate/high")
         for person_field in ("person_a_id", "person_b_id"):
             person_id = row.get(person_field, "")
             if person_id and person_id not in person_ids:
@@ -317,11 +505,12 @@ def main() -> int:
                 backing_ids += split_ids(claim_by_id[claim_id].get("artifact_ids", ""))
                 contradictory.update(split_ids(claim_by_id[claim_id].get("contradicting_artifact_ids", "")))
         groups = artifact_groups(backing_ids, artifact_by_id)
-        for group in sorted(set(split_ids(row.get("independence_groups", "")))):
-            if group.casefold() not in groups:
-                errors.append(
-                    f"{relation_id}: independence_group {group} заявлен, но ни один из артефактов связи к нему не относится"
-                )
+        for group in unbacked_declared_groups(
+            row.get("independence_groups", ""), groups, backing_ids, malformed_artifact_groups
+        ):
+            errors.append(
+                f"{relation_id}: independence_group {group} заявлен, но ни один из артефактов связи к нему не относится"
+            )
         if status in CORROBORATED:
             if len(groups) < 2:
                 warnings.append(
@@ -343,7 +532,8 @@ def main() -> int:
     # Итоговый отчёт: ссылки и статусы должны совпадать с реестрами.
     markers: dict[str, int] = {}
     report = case_dir / "final-report.md"
-    if report.is_file():
+    html_report = case_dir / "report.html"
+    if report.is_file() or html_report.is_file():
         known_ids: dict[str, set[str]] = {
             prefix: set() for prefix in ("A-", "C-", "R-", "P-")
         }
@@ -356,24 +546,51 @@ def main() -> int:
             for row in rows:
                 if row.get(field, "") and id_prefix(row[field]) != row[field]:
                     known_ids.setdefault(id_prefix(row[field]), set()).add(row[field])
-        statuses = {claim_id: row.get("status", "") for claim_id, row in claim_by_id.items()}
+        statuses = {claim_id: row.get("status", "").casefold() for claim_id, row in claim_by_id.items()}
         statuses.update(
-            (row["relationship_id"], row.get("status", ""))
+            (row["relationship_id"], row.get("status", "").casefold())
             for row in relationships
             if row.get("relationship_id")
         )
-        report_text = report.read_text(encoding="utf-8-sig")
-        report_errors, markers = audit_report(report_text, known_ids, statuses)
-        errors.extend(report_errors)
+        confidences = {claim_id: row.get("confidence", "").casefold() for claim_id, row in claim_by_id.items()}
+        confidences.update(
+            (row["relationship_id"], row.get("confidence", "").casefold())
+            for row in relationships
+            if row.get("relationship_id")
+        )
+        if report.is_file():
+            report_text = report.read_text(encoding="utf-8-sig")
+            report_errors, markers = audit_report(report_text, known_ids, statuses)
+            errors.extend(report_errors)
+            warnings.extend(audit_inline_statuses(report_text, statuses, confidences, "final-report.md"))
+        if html_report.is_file():
+            # HTML is read as local text only; no script, URL or stylesheet execution.
+            try:
+                parsed = ReportHTMLReader(html_report.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError, ValueError) as exc:
+                warnings.append(f"report.html: не удалось прочитать текст ({type(exc).__name__}); "
+                                "сверьте отчёт средствами агента")
+            else:
+                html_text = parsed.text()
+                html_errors, html_markers = audit_report(html_text, known_ids, statuses, "report.html", check_markdown=False)
+                errors.extend(html_errors)
+                warnings.extend(audit_inline_statuses(html_text, statuses, confidences, "report.html"))
+                warnings.extend(audit_html_tables(parsed.rows, statuses, confidences))
+                if not report.is_file():
+                    markers = html_markers
 
     # Журнал поисков необязателен; находка без артефакта — предупреждение.
     search_rows: list[dict[str, str]] = []
+    artifacts_without_search_rows: list[str] | None = None
     search_log = case_dir / "search-log.csv"
     if search_log.is_file():
         search_rows, search_errors = read_csv(search_log, {"search_id", "result_status", "artifact_ids"})
         warnings.extend(search_errors)
+        searched_artifact_ids: set[str] = set()
         for row in search_rows:
-            for artifact_id in split_ids(row.get("artifact_ids", "")):
+            artifact_ids = split_ids(row.get("artifact_ids", ""))
+            searched_artifact_ids.update(artifact_ids)
+            for artifact_id in artifact_ids:
                 if artifact_id not in artifact_by_id:
                     warnings.append(
                         f"{row.get('search_id') or '<без ID>'}: неизвестный artifact_id {artifact_id} в журнале поиска"
@@ -385,6 +602,8 @@ def main() -> int:
                     f"{row.get('search_id') or '<без ID>'}: result_status=found, но artifact_ids пуст — "
                     "находка не зарегистрирована как артефакт"
                 )
+        if not search_errors:
+            artifacts_without_search_rows = sorted(artifact_by_id.keys() - searched_artifact_ids)
 
     # Сводка готовности: что ещё не снято. Не ошибки — для решения, выдавать ли отчёт.
     summary = {
@@ -394,6 +613,8 @@ def main() -> int:
         ),
         "report_markers": markers,
     }
+    if artifacts_without_search_rows is not None:
+        summary["artifacts_without_search_rows"] = artifacts_without_search_rows
 
     result = {
         "case_dir": str(case_dir),
@@ -427,6 +648,9 @@ def main() -> int:
             print(f"- {label}: {line or 'нет'}; без кроссподтверждения: {pending}")
         if markers:
             print("- в отчёте: " + ", ".join(f"[{name}]={count}" for name, count in markers.items()))
+        if artifacts_without_search_rows:
+            print("- артефакты без строки журнала (включая материалы пользователя): "
+                  + ", ".join(artifacts_without_search_rows))
         if errors:
             print("\nОШИБКИ:")
             for item in errors:
@@ -436,7 +660,7 @@ def main() -> int:
             for item in warnings:
                 print(f"- {item}")
         if not errors and not warnings:
-            print("Ошибок и предупреждений не найдено.")
+            print("Ошибок и предупреждений в проверенных данных не найдено.")
 
     if errors:
         return 1

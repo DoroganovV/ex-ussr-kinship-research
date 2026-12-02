@@ -177,15 +177,66 @@ class GwarTests(unittest.TestCase):
         with self.assertRaises(common.SourceError):
             gwar.places([])
 
-    def test_places_never_overwrite_an_input_or_contact_the_site(self):
+    def test_offline_comparisons_never_overwrite_an_input_or_contact_the_site(self):
+        for command in ("places", "surnames"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "source.json"
+                common.save_json(source, {"source": "gwar", "hits": [hit(1)], "coverage": {"complete": True}})
+                original = source.read_bytes()
+                with patch.object(gwar, "source_client", side_effect=AssertionError("offline command")):
+                    self.assertEqual(gwar.main([command, "--input", str(source), "--out", str(source)]), 1)
+                    self.assertEqual(source.read_bytes(), original)
+                    output = Path(tmp) / "out.json"
+                    self.assertEqual(gwar.main([command, "--input", str(source), "--out", str(output)]), 0)
+                    for alias_name in ("symlink.json", "hardlink.json"):
+                        alias = Path(tmp) / alias_name
+                        if alias_name == "symlink.json":
+                            alias.symlink_to(source)
+                        else:
+                            alias.hardlink_to(source)
+                        self.assertEqual(gwar.main([command, "--input", str(source), "--out", str(alias)]), 1)
+                        self.assertTrue(alias.samefile(source))
+                    self.assertEqual(source.read_bytes(), original)
+
+    def test_surnames_rank_spellings_by_target_and_keep_card_context(self):
+        def card(number, surname, given="", kind="chelovek_donesenie", **fields):
+            return {"_index": "gwar", "_type": kind, "_id": str(number),
+                    "_source": {"last_name": surname, "first_name": given, **fields}}
+        complete = {"coverage": {"complete": True}, "hits": [
+            card(1, "Тестенко", "Иван", middle_name="Первый", birth_place="Условное село"),
+            card(1, "Тестенко", "Пётр", kind="chelovek_gospital", birth_place_volost="Условная волость"),
+            card(2, "Тэстенко", "Пётр"), card(3, "Дестенко"), card(4, "Условный"), card(5, "")]}
+        partial = {"coverage": {"complete": False}, "hits": [{**card(2, "Тэстенко", "Пётр"), "_score": 4}]}
+        result = gwar.surnames([("volost.json", complete), ("person.json", partial)], "Тестенко")
+        order = [item["as_written"] for item in result["surnames"]]
+        self.assertEqual(order, ["Тестенко", "Тэстенко", "Дестенко", "Условный", ""])
+        first = result["surnames"][0]
+        self.assertEqual(first["cards"], 2)
+        contexts = {row["card_key"]: row for row in first["card_context"]}
+        self.assertEqual(contexts, {
+            "gwar|chelovek_donesenie|1": {"card_id": "1", "card_key": "gwar|chelovek_donesenie|1",
+                                         "first_name": "Иван", "middle_name": "Первый", "birth_place": "Условное село"},
+            "gwar|chelovek_gospital|1": {"card_id": "1", "card_key": "gwar|chelovek_gospital|1",
+                                        "first_name": "Пётр", "birth_place_volost": "Условная волость"},
+        })
+        self.assertEqual(result["surnames"][1]["cards"], 1)
+        self.assertEqual(result["surnames"][1]["similarity"], 1.0)
+        self.assertGreater(result["surnames"][2]["similarity"], result["surnames"][3]["similarity"])
+        self.assertFalse(result["coverage"]["complete"])
+        self.assertEqual(result["coverage"]["scope"], "surname-spellings-in-saved-cards-not-kinship")
+        with self.assertRaises(common.SourceError):
+            gwar.surnames([("other.json", {"rows": []})])
+
+    def test_surnames_cli_writes_partial_result_and_returns_one(self):
         with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "source.json"
-            common.save_json(source, {"source": "gwar", "hits": [hit(1)], "coverage": {"complete": True}})
-            original = source.read_bytes()
+            source = Path(tmp) / "partial.json"
+            output = Path(tmp) / "out.json"
+            common.save_json(source, {"source": "gwar", "hits": [hit(1)], "coverage": {"complete": False}})
             with patch.object(gwar, "source_client", side_effect=AssertionError("offline command")):
-                self.assertEqual(gwar.main(["places", "--input", str(source), "--out", str(source)]), 1)
-                self.assertEqual(source.read_bytes(), original)
-                self.assertEqual(gwar.main(["places", "--input", str(source), "--out", str(Path(tmp) / "places.json")]), 0)
+                self.assertEqual(gwar.main(["surnames", "--input", str(source), "--out", str(output)]), 1)
+            result = common.read_json(output)
+            self.assertFalse(result["coverage"]["complete"])
+            self.assertEqual(result["cards"], 1)
 
 
 class RegistrationTests(unittest.TestCase):
@@ -301,6 +352,131 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(logs[0]["artifact_ids"], "A-0001;A-0002")
         for name, content in untouched.items():
             self.assertEqual((self.case / name).read_bytes(), content)
+
+    def test_register_adapts_to_split_locator_columns(self):
+        """Дело может хранить ссылку и локальную копию в двух колонках.
+
+        Локальная доработка реестра (source_url + local_path) не должна
+        ломать запись после обновления навыка.
+        """
+        register_path = self.case / "artifact-register.csv"
+        header = register_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        header[0] = header[0].replace("source_url_or_path", "source_url,local_path")
+        register_path.write_text("".join(header), encoding="utf-8")
+        copy = self.case / "sources" / "extract.txt"
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_text("Иванов Пётр, мещанин\n", encoding="utf-8")
+        data = self.manual_input(items=[
+            {"id": "page-1", "source_title": "Выписка", "source_url": "https://example.org/book",
+             "local_path": "sources/extract.txt", "names_as_written": "Иванов Пётр",
+             "independence_group": "book-1900", "snapshot": {"line": "Иванов Пётр"}},
+            {"id": "page-2", "source_title": "Заметка без ссылки",
+             "names_as_written": "Иванова Анна", "snapshot": {"line": "Иванова Анна"}}])
+        report = self.register_manual(data)
+        self.assertEqual(report["added_artifacts"], 2)
+        artifact = self.rows("artifact-register.csv")[0]
+        self.assertEqual(artifact["source_url"], "https://example.org/book")
+        self.assertEqual(artifact["local_path"], "sources/extract.txt")
+        self.assertEqual(artifact["independence_group"], "book-1900")
+        self.assertEqual(artifact["sha256"], hashlib.sha256(copy.read_bytes()).hexdigest())
+        self.assertNotIn("source_url_or_path", artifact)
+        note = self.rows("artifact-register.csv")[1]
+        self.assertEqual(note["source_url"], "")
+        self.assertEqual(Path(note["local_path"]).parent.resolve(), (self.case / "sources" / "manual").resolve())
+        self.assertEqual(note["sha256"], hashlib.sha256(Path(note["local_path"]).read_bytes()).hexdigest())
+        self.assertEqual(self.register_manual(data)["added_artifacts"], 0)
+        audit = subprocess.run([sys.executable, str(SCRIPTS / "audit_evidence.py"),
+                                "--case-dir", str(self.case), "--json"], capture_output=True, encoding="utf-8")
+        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+
+    def test_next_id_keeps_case_number_width(self):
+        rows = [{"artifact_id": "A-001"}, {"artifact_id": "A-242"}]
+        self.assertEqual(register_search.next_id(rows, "artifact_id", "A-"), "A-243")
+        self.assertEqual(register_search.next_id([], "artifact_id", "A-"), "A-0001")
+        self.assertEqual(register_search.next_id([{"artifact_id": "A-999"}], "artifact_id", "A-"), "A-1000")
+        self.assertEqual(register_search.next_id([{"search_id": "S-009"}], "search_id", "S-"), "S-010")
+
+    def test_split_register_classifies_combined_local_path_and_streams_hash(self):
+        register = self.case / "artifact-register.csv"
+        register.write_text(register.read_text().replace("source_url_or_path", "source_url,local_path"), encoding="utf-8")
+        copy = self.case / "extract.txt"
+        content = b"synthetic local source\n" * 100
+        copy.write_bytes(content)
+        original_read = Path.read_bytes
+
+        def bounded_read(path):
+            if path == copy:
+                self.fail("Local source copies must be hashed without an unbounded read_bytes")
+            return original_read(path)
+
+        item = {"id": "local", "source_title": "Synthetic extract", "source_url_or_path": "extract.txt"}
+        with patch.object(Path, "read_bytes", bounded_read):
+            self.register_manual(self.manual_input(items=[item]))
+        row = self.rows("artifact-register.csv")[0]
+        self.assertEqual(row["source_url"], "")
+        self.assertEqual(row["local_path"], "extract.txt")
+        self.assertEqual(row["sha256"], hashlib.sha256(content).hexdigest())
+        self.assertEqual(row["directness"], "lead-only")
+
+    def test_missing_local_copy_keeps_unknown_hash_without_parent_guess(self):
+        register = self.case / "artifact-register.csv"
+        register.write_text(register.read_text().replace("source_url_or_path", "source_url,local_path"), encoding="utf-8")
+        (self.case.parent / "missing.txt").write_text("unrelated parent file", encoding="utf-8")
+        item = {"id": "missing", "source_title": "Unavailable copy", "source_url": "https://example.org/book",
+                "local_path": "missing.txt"}
+        self.register_manual(self.manual_input(items=[item]))
+        row = self.rows("artifact-register.csv")[0]
+        self.assertEqual(row["local_path"], "missing.txt")
+        self.assertEqual(row["sha256"], "")
+        self.assertIn("local_copy_hash=unavailable", row["access_notes"])
+        self.assertTrue(list((self.case / "sources" / "manual").glob("*.json")))
+        self.assertEqual(self.register_manual(self.manual_input(items=[item]))["added_artifacts"], 0)
+
+    def test_single_column_url_keeps_snapshot_hash(self):
+        copy = self.case / "extract.txt"
+        copy.write_text("different from the snapshot", encoding="utf-8")
+        item = {"id": "url", "source_title": "Source URL", "source_url_or_path": "https://example.org/book",
+                "local_path": "extract.txt"}
+        self.register_manual(self.manual_input(items=[item]))
+        row = self.rows("artifact-register.csv")[0]
+        snapshot = next((self.case / "sources" / "manual").glob("*.json"))
+        self.assertEqual(row["source_url_or_path"], item["source_url_or_path"])
+        self.assertEqual(row["sha256"], hashlib.sha256(snapshot.read_bytes()).hexdigest())
+        self.assertIn("sha256_of=snapshot", row["access_notes"])
+
+    def test_single_column_local_path_hashes_the_recorded_copy(self):
+        copy = self.case / "scan:page.txt"
+        copy.write_bytes(b"synthetic copy")
+        for i, locator in enumerate((copy.name, str(copy))):
+            with self.subTest(locator=locator):
+                item = {"id": f"local-{i}", "source_title": "Local source", "source_url_or_path": locator}
+                self.register_manual(self.manual_input(items=[item]))
+                row = self.rows("artifact-register.csv")[-1]
+                self.assertEqual(row["source_url_or_path"], locator)
+                self.assertEqual(row["sha256"], hashlib.sha256(copy.read_bytes()).hexdigest())
+
+    def test_combined_locator_keeps_windows_and_colon_paths_local(self):
+        for locator in (r"C:\scans\page.jpg", "C:/scans/page.jpg", "scan:page.jpg"):
+            with self.subTest(locator=locator):
+                values = register_search.locator_values({"source_url_or_path": locator},
+                                                         Path("snapshot.json"), ("source_url", "local_path"))
+                self.assertEqual(values, {"source_url": "", "local_path": locator})
+        self.assertTrue(register_search.is_url_locator("https://example.org/scan"))
+        explicit = register_search.locator_values({"source_url": "urn:synthetic:source"},
+                                                  Path("snapshot.json"), ("source_url", "local_path"))
+        self.assertEqual(explicit, {"source_url": "urn:synthetic:source", "local_path": ""})
+
+    def test_explicit_source_url_remains_authoritative_for_hash(self):
+        item = {"id": "explicit", "source_title": "Explicit URI", "source_url": "urn:synthetic:source"}
+        self.register_manual(self.manual_input(items=[item]))
+        row = self.rows("artifact-register.csv")[0]
+        snapshot = next((self.case / "sources" / "manual").glob("*.json"))
+        self.assertEqual(row["source_url_or_path"], item["source_url"])
+        self.assertEqual(row["sha256"], hashlib.sha256(snapshot.read_bytes()).hexdigest())
+
+    def test_unresolved_home_keeps_local_copy_hash_unknown(self):
+        with patch.object(Path, "expanduser", side_effect=RuntimeError("unresolved home")):
+            self.assertEqual(register_search.local_copy_hash(self.case, "~unavailable/scan.jpg"), "")
 
     def test_manual_sources_with_same_local_record_id_stay_separate(self):
         item = {"id": "page-1", "source_title": "Локальная заметка", "snapshot": {"line": "Условный текст"}}
