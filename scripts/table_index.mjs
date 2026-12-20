@@ -406,20 +406,197 @@ function readTableXlsx(payload, sheet) {
   return [header, result, name];
 }
 
-function readTable(file, payload, sheet) {
+// Хвостовая запятая или отформатированные пустые ячейки XLSX — не столбцы.
+function dropTrailingEmpty(values) {
+  let end = values.length;
+  while (end && !pyStrip(String(values[end - 1]))) end -= 1;
+  return values.slice(0, end);
+}
+
+// Число JSON с исходной записью: Python различает int и float.
+class JsonNumber {
+  constructor(text) {
+    this.text = text;
+    this.isFloat = /[.eE]/.test(text) || ['NaN', 'Infinity', '-Infinity'].includes(text);
+  }
+
+  get finite() {
+    return !this.isFloat || Number.isFinite(Number(this.text));
+  }
+
+  toString() {
+    return this.isFloat ? pyFloatRepr(Number(this.text)) : BigInt(this.text).toString();
+  }
+}
+
+// repr(float) в Python: кратчайшие цифры, экспонента при порядке < -4 или ≥ 16.
+export function pyFloatRepr(value) {
+  if (Number.isNaN(value)) return 'nan';
+  if (!Number.isFinite(value)) return value > 0 ? 'inf' : '-inf';
+  if (value === 0) return Object.is(value, -0) ? '-0.0' : '0.0';
+  const sign = value < 0 ? '-' : '';
+  const [mantissa, exponentText] = Math.abs(value).toExponential().split('e');
+  const digits = mantissa.replace('.', '');
+  const exponent = parseInt(exponentText, 10);
+  if (exponent >= -4 && exponent < 16) {
+    if (exponent < 0) return sign + '0.' + '0'.repeat(-exponent - 1) + digits;
+    const whole = digits.padEnd(exponent + 1, '0');
+    const fraction = digits.slice(exponent + 1);
+    return sign + whole.slice(0, exponent + 1) + '.' + (fraction || '0');
+  }
+  const body = digits.length > 1 ? digits[0] + '.' + digits.slice(1) : digits;
+  return sign + body + 'e' + (exponent < 0 ? '-' : '+') + String(Math.abs(exponent)).padStart(2, '0');
+}
+
+// json.loads с object_pairs_hook, запрещающим повторные ключи; объекты — массивы пар.
+function parseJsonPairs(text) {
+  let at = 0;
+  const fail = (message, position = at) => {
+    const before = text.slice(0, position);
+    const line = before.split('\n').length;
+    const column = position - before.lastIndexOf('\n');
+    throw new TableError(`${message}: line ${line} column ${column} (char ${position})`);
+  };
+  const space = () => { while (at < text.length && ' \t\n\r'.includes(text[at])) at += 1; };
+  const string = () => {
+    at += 1;
+    let result = '';
+    for (;;) {
+      if (at >= text.length) fail('Unterminated string starting at');
+      const char = text[at];
+      if (char === '"') { at += 1; return result; }
+      if (char < ' ') fail('Invalid control character at');
+      if (char !== '\\') { result += char; at += 1; continue; }
+      const escape = text[at + 1];
+      const simple = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+      if (escape in simple) { result += simple[escape]; at += 2; continue; }
+      if (escape !== 'u' || !/^[0-9a-fA-F]{4}$/.test(text.slice(at + 2, at + 6))) fail('Invalid \\escape');
+      result += String.fromCharCode(parseInt(text.slice(at + 2, at + 6), 16));
+      at += 6;
+    }
+  };
+  const value = () => {
+    space();
+    const char = text[at];
+    if (char === '"') return string();
+    if (char === '{') {
+      at += 1;
+      const pairs = [];
+      const seen = new Set();
+      space();
+      if (text[at] === '}') { at += 1; return { pairs }; }
+      for (;;) {
+        space();
+        if (text[at] !== '"') fail('Expecting property name enclosed in double quotes');
+        const key = string();
+        space();
+        if (text[at] !== ':') fail("Expecting ':' delimiter");
+        at += 1;
+        const item = value();
+        if (seen.has(key)) throw new TableError(`повторяющийся ключ JSON: ${pyRepr(key)}`);
+        seen.add(key);
+        pairs.push([key, item]);
+        space();
+        if (text[at] === '}') { at += 1; return { pairs }; }
+        if (text[at] !== ',') fail("Expecting ',' delimiter");
+        at += 1;
+      }
+    }
+    if (char === '[') {
+      at += 1;
+      const items = [];
+      space();
+      if (text[at] === ']') { at += 1; return items; }
+      for (;;) {
+        items.push(value());
+        space();
+        if (text[at] === ']') { at += 1; return items; }
+        if (text[at] !== ',') fail("Expecting ',' delimiter");
+        at += 1;
+      }
+    }
+    for (const [word, result] of [['true', true], ['false', false], ['null', null]]) {
+      if (text.startsWith(word, at)) { at += word.length; return result; }
+    }
+    const number = /^(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][-+]?\d+)?|NaN|-?Infinity)/.exec(text.slice(at));
+    if (!number) fail('Expecting value');
+    at += number[0].length;
+    return new JsonNumber(number[0]);
+  };
+  const result = value();
+  space();
+  if (at !== text.length) fail('Extra data');
+  return result;
+}
+
+const isJsonObject = (item) => item !== null && typeof item === 'object' && Array.isArray(item.pairs);
+const pyText = (item) => (item === true ? 'True' : item === false ? 'False' : String(item));
+
+function readJsonTable(payload, recordsKey) {
+  let data = parseJsonPairs(decodeUtf8(payload, { sig: true }));
+  if (recordsKey !== null) {
+    const pair = isJsonObject(data) ? data.pairs.find(([key]) => key === recordsKey) : undefined;
+    if (!pair) throw new TableError(`нет массива JSON: ${pyRepr(recordsKey)}`);
+    data = pair[1];
+  }
+  if (!Array.isArray(data)) throw new TableError('JSON должен быть массивом записей; для объекта укажите --records-key');
+  if (data.length > LIMITS.MAX_ROWS) throw new TableError('JSON превышает лимит записей');
+  const header = [];
+  const seen = new Set();
+  let textSize = 0;
+  for (const [index, row] of data.entries()) {
+    if (!isJsonObject(row)) throw new TableError(`запись JSON ${index}: ожидался объект`);
+    for (const [key, item] of row.pairs) {
+      if (!pyStrip(key)) throw new TableError(`запись JSON ${index}: пустой ключ`);
+      if (key !== pyStrip(key)) throw new TableError(`запись JSON ${index}: пробелы по краям ключа ${pyRepr(key)}`);
+      if (Array.isArray(item) || isJsonObject(item)) {
+        throw new TableError(`запись JSON ${index}, поле ${pyRepr(key)}: поддерживаются только скалярные значения`);
+      }
+      if (item instanceof JsonNumber && !item.finite) throw new TableError(`запись JSON ${index}, поле ${pyRepr(key)}: недопустимое число`);
+      if (!key.isWellFormed() || (typeof item === 'string' && !item.isWellFormed())) {
+        throw new TableError(`запись JSON ${index}: непарный символ Unicode`);
+      }
+      if (!seen.has(key)) {
+        seen.add(key);
+        header.push(key);
+        if (header.length > LIMITS.MAX_COLUMNS) throw new TableError('JSON превышает лимит столбцов');
+      }
+      textSize += item === null ? 0 : length(pyText(item));
+      if (textSize > LIMITS.MAX_LOGICAL_TEXT) throw new TableError('JSON превышает лимит текста');
+    }
+  }
+  if (!header.length) throw new TableError('пустой JSON или записи без полей');
+  if (data.length * header.length > LIMITS.MAX_CELLS) throw new TableError('JSON превышает лимит ячеек');
+  // Разреженный ввод всё равно разворачивает каждый заголовок в каждой строке вывода.
+  textSize += data.length * header.reduce((total, key) => total + length(key), 0);
+  if (textSize > LIMITS.MAX_LOGICAL_TEXT) throw new TableError('JSON превышает лимит текста');
+  const rows = data.map((row, index) => {
+    const values = new Map(row.pairs);
+    return [index + 1, header.map((key) => (values.get(key) == null ? '' : pyText(values.get(key))))];
+  });
+  return [header, rows, null];
+}
+
+function readTable(file, payload, sheet, recordsKey = null) {
   const suffix = path.extname(file).toLowerCase();
+  if (suffix !== '.json' && recordsKey !== null) throw new TableError('--records-key применяется только к JSON');
+  if (suffix === '.json') {
+    if (sheet !== null) throw new TableError('--sheet применяется только к XLSX');
+    return readJsonTable(payload, recordsKey);
+  }
   if (suffix === '.csv') {
     if (sheet !== null) throw new TableError('--sheet применяется только к XLSX');
     return readCsv(payload);
   }
-  if (suffix !== '.xlsx') throw new TableError('поддерживаются CSV и XLSX');
+  if (suffix !== '.xlsx') throw new TableError('поддерживаются CSV, XLSX и JSON');
   return readTableXlsx(payload, sheet);
 }
 
-export function analyze(file, rawSheet, nameColumns, variants, groupColumns, contains = false) {
+export function analyze(file, rawSheet, nameColumns, variants, groupColumns, contains = false, recordsKey = null) {
+  const isJson = path.extname(String(file)).toLowerCase() === '.json';
   const payload = readPayload(file);
-  const [rawHeader, sourceRows, sheet] = readTable(file, payload, rawSheet ?? null);
-  const header = rawHeader.map((name) => pyStrip(name));
+  const [rawHeader, sourceRows, sheet] = readTable(file, payload, rawSheet ?? null, recordsKey ?? null);
+  const header = dropTrailingEmpty(rawHeader).map((name) => pyStrip(name));
   if (header.some((name) => !name) || new Set(header).size !== header.length) {
     throw new TableError('заголовки должны быть непустыми и уникальными');
   }
@@ -431,15 +608,35 @@ export function analyze(file, rawSheet, nameColumns, variants, groupColumns, con
   const terms = [...new Set(variants.map(normalize))];
   if (!terms.length || terms.includes('')) throw new TableError('укажите непустые варианты поиска');
   const rows = [];
-  for (const [number, rawValues] of sourceRows) {
-    if (!rawValues.some((value) => pyStrip(value))) continue;
+  let examined = 0;
+  const emptySearchFields = Object.fromEntries(nameColumns.map((column) => [column, 0]));
+  for (const [number, sourceValues] of sourceRows) {
+    let rawValues = sourceValues;
+    if (!isJson) {
+      rawValues = dropTrailingEmpty(rawValues);
+      if (!rawValues.length) continue;
+    }
+    examined += 1;
     if (rawValues.length > header.length) throw new TableError(`строка ${number}: полей больше, чем заголовков`);
     const values = [...rawValues, ...Array(header.length - rawValues.length).fill('')];
     const data = Object.fromEntries(header.map((name, index) => [name, values[index]]));
-    const searchValues = nameColumns.map((column) => normalize(data[column]));
-    const found = terms.filter((term) => searchValues.some((value) => (contains ? value.includes(term) : term === value)));
+    const searchValues = Object.keys(emptySearchFields).map((column) => [column, normalize(data[column])]);
+    for (const [column, value] of searchValues) if (!value) emptySearchFields[column] += 1;
+    const found = [];
+    const matchedColumns = new Set();
+    for (const term of terms) {
+      const matches = searchValues.filter(([, value]) => (contains ? value.includes(term) : term === value)).map(([column]) => column);
+      if (matches.length) {
+        found.push(term);
+        for (const column of matches) matchedColumns.add(column);
+      }
+    }
+    if (!found.length && !groupColumns.length) continue;
     const key = groupColumns.map((column) => normalize(data[column]));
-    rows.push({ row: number, values: data, matched_variants: found, key });
+    const entry = { row: number, values: data, matched_variants: found,
+      matched_columns: searchValues.map(([column]) => column).filter((column) => matchedColumns.has(column)), key };
+    if (isJson) entry.record_index = number - 1;
+    rows.push(entry);
   }
   const buckets = new Map();
   const ungrouped = [];
@@ -455,12 +652,17 @@ export function analyze(file, rawSheet, nameColumns, variants, groupColumns, con
   const groups = [...buckets.values()]
     .filter(({ entries }) => entries.some((entry) => entry.matched_variants.length))
     .map(({ key, entries }) => ({ key: Object.fromEntries(groupColumns.map((column, index) => [column, key[index]])), rows: entries }));
-  return {
+  const result = {
     source: { file: String(file), sha256: createHash('sha256').update(payload).digest('hex'), sheet },
     search: { columns: nameColumns, variants, mode: contains ? 'contains' : 'exact', group_by: groupColumns },
-    rows_examined: rows.length, groups, ungrouped_matches: ungrouped,
+    rows_examined: examined, groups, ungrouped_matches: ungrouped,
     notice: 'Группы — совпадения полей, а не установленные личности или родство. Проверьте исходные записи и охват.',
   };
+  if (isJson) {
+    result.source.records_key = recordsKey ?? null;
+    result.empty_search_fields = emptySearchFields;
+  }
+  return result;
 }
 
 // Граница вывода дела та же, что у других помощников, но запись только в новый файл:
@@ -485,9 +687,10 @@ export function writeNewResult(file, encoded) {
 }
 
 export async function main(argv, { stdout = (text) => process.stdout.write(text), stderr = (text) => process.stderr.write(text) } = {}) {
-  const parser = new ArgumentParser({ description: 'Поиск в локальном индексе CSV/XLSX и группировка строк по выбранным полям.' });
+  const parser = new ArgumentParser({ description: 'Поиск в локальном индексе CSV/XLSX/JSON и группировка строк по выбранным полям.' });
   parser.addArgument({ name: 'file' });
   parser.addArgument({ flag: '--sheet', help: 'имя листа XLSX' });
+  parser.addArgument({ flag: '--records-key', help: 'ключ массива записей в объекте JSON; для корневого массива не нужен' });
   parser.addArgument({ flag: '--name-column', action: 'append', required: true, help: 'столбец поиска; можно повторить' });
   parser.addArgument({ flag: '--variant', action: 'append', required: true, help: 'вариант написания; можно повторить' });
   parser.addArgument({ flag: '--group-by', action: 'append', default: [], help: 'поле группировки; можно повторить' });
@@ -495,12 +698,12 @@ export async function main(argv, { stdout = (text) => process.stdout.write(text)
   parser.addArgument({ flag: '--out', help: 'новый JSON-файл; существующие файлы не перезаписываются' });
   const args = parser.parse(argv);
   try {
-    const result = analyze(args.file, args.sheet, args.name_column, args.variant, args.group_by, args.contains);
+    const result = analyze(args.file, args.sheet, args.name_column, args.variant, args.group_by, args.contains, args.records_key);
     const encoded = dumps(result, { indent: 2 }) + '\n';
     if (args.out) writeNewResult(args.out, Buffer.from(encoded, 'utf8'));
     else stdout(encoded);
   } catch (error) {
-    if (error instanceof TableError || error instanceof SourceError) stderr(`Ошибка: ${error.message}\n`);
+    if (error instanceof TableError || error instanceof SourceError || error instanceof RangeError) stderr(`Ошибка: ${error.message}\n`);
     else if (error.code) stderr(`Ошибка: [${error.code}] ${error.message}\n`);
     else throw error;
     return 2;

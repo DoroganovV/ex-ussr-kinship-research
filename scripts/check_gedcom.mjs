@@ -7,11 +7,11 @@ import path from 'node:path';
 import { duplicateIds, readCsv } from './audit_evidence.mjs';
 import { ArgumentParser, runMain } from './cli.mjs';
 import { casefold, compareStrings, dumps, pyRepr, pyStrip, sortedStrings } from './py_compat.mjs';
-import { resolvePath } from './research_common.mjs';
+import { expandUser, resolvePath } from './research_common.mjs';
 
 const ESTABLISHED = new Set(['single-source', 'corroborated', 'strongly-corroborated']);
 
-const POINTER_TARGETS = {
+export const POINTER_TARGETS = {
   FAMC: 'FAM', FAMS: 'FAM',
   HUSB: 'INDI', WIFE: 'INDI', CHIL: 'INDI', ASSO: 'INDI', ALIA: 'INDI',
   SUBM: 'SUBM', ANCI: 'SUBM', DESI: 'SUBM', SUBN: 'SUBN',
@@ -157,7 +157,7 @@ function completesUtf8(tail, value) {
 }
 
 // Восстанавливает символы на соседних границах продолжения для проверки.
-function joinConcSplitCharacters(raw) {
+export function joinConcSplitCharacters(raw) {
   // Однобайтовое чтение сохраняет строки, уровни и теги, не принимая
   // нераскодированные значения за текст.
   const records = parse(raw.toString('latin1'), [], []);
@@ -195,7 +195,7 @@ function joinConcSplitCharacters(raw) {
   return [Buffer.concat(lines), joined];
 }
 
-function detectVersion(records) {
+export function detectVersion(records) {
   const head = records.length && records[0].tag === 'HEAD' ? records[0] : null;
   const gedc = head ? head.first('GEDC') : null;
   const vers = gedc ? gedc.first('VERS') : null;
@@ -205,7 +205,7 @@ function detectVersion(records) {
   return vers.value;
 }
 
-function parse(text, errors, warnings) {
+export function parse(text, errors, warnings) {
   const records = [];
   const stack = [];
   splitLines(text).forEach(([rawLine], index) => {
@@ -247,7 +247,7 @@ function parse(text, errors, warnings) {
 }
 
 // Обход в глубину без рекурсии: глубокие деревья расширений не исчерпывают стек.
-function walk(nodes) {
+export function walk(nodes) {
   const result = [];
   const pending = [...nodes].reverse();
   while (pending.length) {
@@ -362,8 +362,29 @@ function unassertedFamc(link) {
   return Boolean(status && ['CHALLENGED', 'DISPROVEN'].includes((status.value ?? '').toUpperCase()));
 }
 
+const RECORD_URIS_7 = Object.fromEntries(['FAM', 'INDI', 'OBJE', 'REPO', 'SNOTE', 'SOUR', 'SUBM']
+  .map((tag) => [`https://gedcom.io/terms/v7/record-${tag}`, tag]));
+
 function checkLinks(records, version, errors) {
   const pointerSyntax = XREF[version ?? ''] ?? ANY_POINTER;
+  // Расширенные записи GEDCOM 7 (HEAD.SCHMA.TAG _ALIAS URI) — псевдонимы стандартных записей.
+  const recordAliases = new Map();
+  const schema = version === '7' && records.length && records[0].tag === 'HEAD' ? records[0].first('SCHMA') : null;
+  if (schema) {
+    for (const definition of schema.values('TAG')) {
+      const space = definition.indexOf(' ');
+      const alias = space < 0 ? definition : definition.slice(0, space);
+      const uri = space < 0 ? '' : definition.slice(space + 1);
+      if (alias.startsWith('_') && Object.hasOwn(RECORD_URIS_7, uri)) {
+        if (!recordAliases.has(alias)) recordAliases.set(alias, new Set());
+        recordAliases.get(alias).add(RECORD_URIS_7[uri]);
+      }
+    }
+  }
+  const aliasOf = (tag, expected) => {
+    const targets = recordAliases.get(tag);
+    return Boolean(targets) && targets.size === 1 && targets.has(expected);
+  };
   const defined = new Map();
   for (const record of records) {
     if (!record.xref) continue;
@@ -381,7 +402,7 @@ function checkLinks(records, version, errors) {
     }
     // В GEDCOM 7 NOTE-указатель уже диагностирован как ошибка версии.
     const expected = version === '7' && node.tag === 'NOTE' ? null : POINTER_TARGETS[node.tag] ?? null;
-    if (expected && target.tag !== expected) errors.push(`строка ${node.line}: ${node.tag} ${value} указывает на ${target.tag}, ожидается ${expected}`);
+    if (expected && target.tag !== expected && !aliasOf(target.tag, expected)) errors.push(`строка ${node.line}: ${node.tag} ${value} указывает на ${target.tag}, ожидается ${expected}`);
   }
   for (const record of records) {
     if (record.tag === 'FAM' && record.xref) {
@@ -424,7 +445,14 @@ function readRegister(file, required, errors) {
 
 const statusList = (rows) => sortedStrings(new Set(rows.map((row) => row.status))).join(', ');
 
-function checkRegisters(records, caseDir, errors, warnings) {
+// Перечисляет ID реестра и указанные артефакты, не оценивая их содержание.
+function relationDetails(rows) {
+  return rows.map((row) => `${row.relationship_id || 'без ID'} (${row.status || 'без статуса'}; `
+    + `источники: ${row.supporting_artifact_ids || 'не указаны'}; `
+    + `противоречащие: ${row.contradicting_artifact_ids || 'не указаны'})`).join('; ');
+}
+
+function checkRegisters(records, caseDir, errors, warnings, idMap = null) {
   const registerErrors = [];
   const personRows = readRegister(path.join(caseDir, 'person-register.csv'), ['person_id'], registerErrors);
   const relations = readRegister(path.join(caseDir, 'relationship-register.csv'),
@@ -438,15 +466,57 @@ function checkRegisters(records, caseDir, errors, warnings) {
   const field = (row, name) => row[name] ?? '';
   const people = new Map(personRows.filter((row) => row.person_id).map((row) => [row.person_id, row]));
   const indiByXref = new Map(records.filter((record) => record.tag === 'INDI' && record.xref).map((record) => [record.xref, record]));
+  const mapped = new Map();
+  const mapErrors = [];
+  if (idMap !== null) {
+    const mapName = path.basename(idMap);
+    const rows = readRegister(idMap, ['xref', 'person_id'], mapErrors);
+    const usedPeople = new Set();
+    rows.forEach((row, offset) => {
+      const index = offset + 2;
+      const xref = field(row, 'xref');
+      const personId = field(row, 'person_id');
+      if (!xref || !personId) mapErrors.push(`${mapName}: запись ${index}: нужны xref и person_id`);
+      else if (!indiByXref.has(xref)) mapErrors.push(`${mapName}: запись ${index}: INDI ${xref} не найдена`);
+      else if (!people.has(personId)) mapErrors.push(`${mapName}: запись ${index}: person_id ${personId} не найден`);
+      else if (mapped.has(xref) || usedPeople.has(personId)) mapErrors.push(`${mapName}: запись ${index}: повтор xref или person_id`);
+      else {
+        mapped.set(xref, personId);
+        usedPeople.add(personId);
+      }
+    });
+    const effective = new Map();
+    for (const [xref, record] of indiByXref) {
+      const refs = [...new Set(record.values('REFN').filter((value) => people.has(value)))];
+      if (refs.length > 1) {
+        mapErrors.push(`${xref}: несколько REFN соответствуют разным person_id`);
+        continue;
+      }
+      const ref = refs[0] ?? null;
+      if (mapped.has(xref) && ref && mapped.get(xref) !== ref) {
+        mapErrors.push(`${xref}: REFN ${ref} противоречит таблице соответствий ${mapped.get(xref)}`);
+        continue;
+      }
+      const personId = mapped.get(xref) || ref;
+      if (personId && effective.has(personId)) mapErrors.push(`${xref}: person_id ${personId} уже связан с ${effective.get(personId)}`);
+      else if (personId) effective.set(personId, xref);
+    }
+    if (mapErrors.length) {
+      errors.push(...mapErrors);
+      warnings.push('сверка с реестрами пропущена из-за ошибок таблицы соответствий');
+      return;
+    }
+  }
   const personOf = new Map();
   const unmatched = [];
   for (const record of records) {
     if (record.tag !== 'INDI' || !record.xref) continue;
-    const ids = sortedStrings(new Set(record.values('REFN').filter((value) => people.has(value))));
+    let ids = sortedStrings(new Set(record.values('REFN').filter((value) => people.has(value))));
     if (ids.length > 1) {
       errors.push(`${record.xref}: несколько REFN соответствуют разным person_id: ${ids.join(', ')}`);
       continue;
     }
+    if (mapped.has(record.xref)) ids = [mapped.get(record.xref)];
     if (!ids.length) {
       unmatched.push(record.xref);
       continue;
@@ -455,12 +525,12 @@ function checkRegisters(records, caseDir, errors, warnings) {
     personOf.set(record.xref, ids[0]);
   }
   if (!personOf.size) {
-    warnings.push('ни у одной INDI нет REFN с person_id из реестра; сверка с реестрами пропущена');
+    warnings.push('нет соответствий INDI с person_id по REFN или таблице; сверка с реестрами пропущена');
     return;
   }
   if (unmatched.length) {
     const more = unmatched.length > 20 ? ` и ещё ${unmatched.length - 20}` : '';
-    warnings.push(`INDI без REFN с person_id из реестра, не сверены: ${unmatched.slice(0, 20).join(', ')}${more}`);
+    warnings.push(`INDI без соответствия person_id, не сверены: ${unmatched.slice(0, 20).join(', ')}${more}`);
   }
   const pairKey = (a, b) => `${a}\u0000${b}`;
   const exported = new Set();
@@ -482,7 +552,11 @@ function checkRegisters(records, caseDir, errors, warnings) {
         }
         warnings.push(warning);
       } else if (!found.some((row) => ESTABLISHED.has(field(row, 'status')))) {
-        errors.push(`${record.xref}: пара ${parents[0]} и ${parents[1]} в реестре со статусом ${statusList(found)}, ниже single-source`);
+        errors.push(`${record.xref}: пара ${parents[0]} и ${parents[1]} в реестре со статусом ${statusList(found)}, ниже single-source. `
+          + `Записи: ${relationDetails(found)}`);
+      } else if (found.some((row) => row.status === 'contradicted')) {
+        warnings.push(`${record.xref}: пара ${parents[0]} и ${parents[1]}: есть установленная `
+          + `и опровергнутая строки. Сверьте записи: ${relationDetails(found)}`);
       }
     }
     for (const child of record.values('CHIL')) {
@@ -504,7 +578,13 @@ function checkRegisters(records, caseDir, errors, warnings) {
           && field(row, 'person_a_id') === parent && field(row, 'person_b_id') === childId);
         if (!found.length) errors.push(`${record.xref}: ${parent} parent-of ${childId} нет в relationship-register.csv`);
         else if (!found.some((row) => ESTABLISHED.has(field(row, 'status')))) {
-          errors.push(`${record.xref}: ${parent} parent-of ${childId} в реестре со статусом ${statusList(found)}, ниже single-source`);
+          errors.push(`${record.xref}: ${parent} parent-of ${childId} в реестре со статусом ${statusList(found)}, ниже single-source. `
+            + `Записи: ${relationDetails(found)}`);
+        } else if (found.some((row) => row.status === 'contradicted')) {
+          const rows = found.map((row) => `${row.relationship_id || 'без ID'} (${row.status})`).join(', ');
+          warnings.push(`${record.xref}: ${parent} parent-of ${childId}: `
+            + `есть установленная и опровергнутая строки. Сверьте записи: ${rows}. `
+            + `Источники по реестру: ${relationDetails(found)}`);
         }
       }
     }
@@ -534,9 +614,12 @@ function checkRegisters(records, caseDir, errors, warnings) {
   }
 }
 
-export function checkFile(file, caseDir = null) {
+export function checkFile(file, caseDir = null, idMap = null) {
   const errors = [];
   const warnings = [];
+  if (idMap !== null && caseDir === null) {
+    return { file: String(file), version: null, counts: {}, warnings: [], errors: ['--id-map требует --case-dir'] };
+  }
   let raw;
   try {
     raw = fs.readFileSync(file);
@@ -572,7 +655,7 @@ export function checkFile(file, caseDir = null) {
   checkHeader(records, version, text, errors);
   checkSyntax(nodes, lines, version, errors, warnings, new Set(joined));
   checkLinks(records, version, errors);
-  if (caseDir !== null) checkRegisters(records, caseDir, errors, warnings);
+  if (caseDir !== null) checkRegisters(records, caseDir, errors, warnings, idMap);
   const counts = Object.fromEntries(['INDI', 'FAM', 'SOUR'].map((tag) => [tag, records.filter((record) => record.tag === tag).length]));
   return { file: String(file), version, counts, errors, warnings };
 }
@@ -585,8 +668,13 @@ export async function main(argv, { stdout = (text) => process.stdout.write(text)
   });
   parser.addArgument({ name: 'path', help: 'Путь к файлу .ged' });
   parser.addArgument({ flag: '--case-dir', help: 'Директория дела: сверить людей (REFN = person_id) и связи с реестрами' });
+  parser.addArgument({ flag: '--id-map', help: 'CSV с явными соответствиями xref,person_id; требует --case-dir' });
   parser.addArgument({ flag: '--json', action: 'store_true', help: 'Вывести JSON' });
   const args = parser.parse(argv);
+  if (args.id_map && !args.case_dir) {
+    stderr('Ошибка: --id-map требует --case-dir\n');
+    return 2;
+  }
   const file = resolvePath(args.path);
   if (!isFile(file)) {
     stderr(`Ошибка: файл не найден: ${file}\n`);
@@ -602,7 +690,7 @@ export async function main(argv, { stdout = (text) => process.stdout.write(text)
       }
     }
   }
-  const result = checkFile(file, caseDir);
+  const result = checkFile(file, caseDir, args.id_map ? expandUser(args.id_map) : null);
   if (args.json) stdout(dumps(result, { indent: 2 }) + '\n');
   else {
     const { counts } = result;

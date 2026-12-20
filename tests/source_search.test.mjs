@@ -198,13 +198,13 @@ describe('GwarTests', () => {
     assert.throws(() => gwar.surnames([['other.json', { rows: [] }]]), SourceError);
   });
 
-  test('test_surnames_cli_writes_partial_result_and_returns_one', async (t) => {
+  test('test_surnames_cli_writes_partial_result_and_returns_three', async (t) => {
     const directory = tempDir(t);
     const source = path.join(directory, 'partial.json');
     const output = path.join(directory, 'out.json');
     saveJson(source, { source: 'gwar', hits: [hit(1)], coverage: { complete: false } });
     const deps = { ...captureIo(), sourceClient: () => assert.fail('offline command') };
-    assert.equal(await gwar.main(['surnames', '--input', source, '--out', output], deps), 1);
+    assert.equal(await gwar.main(['surnames', '--input', source, '--out', output], deps), 3);
     const result = JSON.parse(fs.readFileSync(output, 'utf8'));
     assert.equal(result.coverage.complete, false);
     assert.equal(result.cards, 1);
@@ -608,8 +608,10 @@ describe('RegistrationLocatorTests', () => {
     assert.equal(artifact.sha256, sha(fs.readFileSync(copy)));
     assert.ok(!('source_url_or_path' in artifact));
     assert.equal(note.source_url, '');
-    assert.equal(path.dirname(note.local_path).toLowerCase(), c.file(path.join('sources', 'manual')).toLowerCase());
-    assert.equal(note.sha256, sha(fs.readFileSync(note.local_path)));
+    assert.ok(!path.isAbsolute(note.local_path));
+    assert.equal(path.posix.dirname(note.local_path), 'sources/manual');
+    assert.equal(note.sha256, sha(fs.readFileSync(c.file(note.local_path))));
+    assert.ok(note.access_notes.includes(`snapshot=${note.local_path}; sha256_of=${note.local_path}`), note.access_notes);
     assert.equal((await c.registerManual(data)).added_artifacts, 0);
     const audit = runScript('audit_evidence.mjs', ['--case-dir', c.kase, '--json']);
     assert.equal(audit.status, 0, audit.stdout + audit.stderr);

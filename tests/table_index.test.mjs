@@ -283,3 +283,116 @@ test('xlsx_numbers_booleans_and_dates_follow_openpyxl_strings', (t) => {
   // «3.0» в XML — дробное число, как у openpyxl: str(3.0) == '3.0'; целое 5 остаётся «5».
   assert.deepEqual(values, ['5', '1.5', '3.0', '1e-07']);
 });
+
+// --- Индексы JSON и хвостовые пустые ячейки (upstream 1.80) ---
+
+const jsonFile = (directory) => path.join(directory, 'index.json');
+
+test('test_json_parent_role_locator_and_missing_fields', (t) => {
+  const { directory } = setup(t);
+  const file = jsonFile(directory);
+  const data = { meta: { scope: 'partial' }, records: [
+    { name: 'Mara', father: 'Petro  Yarem', mother: 'Olena', ark: 'example/1' },
+    { name: 'Petro Yarem', father: '', mother: null, ark: 'example/2' },
+    { name: 'Another', mother: 'Olena', ark: 'example/3' },
+    {},
+  ] };
+  fs.writeFileSync(file, JSON.stringify(data), 'utf8');
+  const result = analyze(file, null, ['name', 'father', 'mother'], ['petro yarem'], [], false, 'records');
+  const hits = result.ungrouped_matches;
+  assert.equal(result.rows_examined, 4);
+  assert.equal(result.source.records_key, 'records');
+  assert.equal(result.source.sha256, sha(fs.readFileSync(file)));
+  assert.deepEqual(hits.map((hit) => [hit.record_index, hit.matched_columns]), [[0, ['father']], [1, ['name']]]);
+  assert.equal(hits[0].values.ark, 'example/1');
+  assert.deepEqual(result.empty_search_fields, { name: 1, father: 3, mother: 2 });
+  assert.ok(result.notice.includes('не установленные личности или родство'));
+});
+
+test('test_json_search_later_columns_and_grouping', (t) => {
+  const { directory } = setup(t);
+  const file = jsonFile(directory);
+  fs.writeFileSync(file, JSON.stringify([{ name: 'Pavel', father: 'Ivan', house: 'A' },
+    { name: 'Kateryna', mother: 'Marya', father: 'Ivan', house: 'A' },
+    { name: 'Other', father: 'Ivan', house: 'B' }]), 'utf8');
+  const result = analyze(file, null, ['mother'], ['marya'], ['house']);
+  assert.deepEqual(result.groups[0].rows.map((row) => row.record_index), [0, 1]);
+  assert.deepEqual(result.groups[0].rows[1].matched_columns, ['mother']);
+  assert.deepEqual(result.empty_search_fields, { mother: 2 });
+});
+
+test('test_json_scalars_follow_python_str', (t) => {
+  const { directory } = setup(t);
+  const file = jsonFile(directory);
+  fs.writeFileSync(file, '[{"name": "Petro", "n": 1, "f": 1.0, "big": 1e16, "small": 0.00001, "ok": true, "no": false, "none": null}]', 'utf8');
+  const [hit] = analyze(file, null, ['name'], ['petro'], []).ungrouped_matches;
+  assert.deepEqual(hit.values, { name: 'Petro', n: '1', f: '1.0', big: '1e+16', small: '1e-05', ok: 'True', no: 'False', none: '' });
+});
+
+test('test_json_invalid_data_has_no_partial_output', (t) => {
+  const { directory } = setup(t);
+  const file = jsonFile(directory);
+  for (const raw of ['{"records": [{"name": "Petro"}, {"name": {"full": "Petro"}}]}',
+    '{"records": [{"name": "Petro", "name": "Other"}]}',
+    '{"other": []}',
+    '{"records": [{"name": "\\ud800"}]}',
+    '{"records": [{"name": NaN}]}']) {
+    fs.writeFileSync(file, raw, 'utf8');
+    const proc = runScript('table_index.mjs', [file, '--records-key', 'records', '--name-column', 'name', '--variant', 'Petro']);
+    assert.equal(proc.status, 2, raw);
+    assert.equal(proc.stdout, '');
+    assert.ok(proc.stderr, raw);
+  }
+});
+
+test('test_json_size_bounds_and_no_overwrite', (t) => {
+  const { directory } = setup(t);
+  const file = jsonFile(directory);
+  fs.writeFileSync(file, '[{"name":"Petro"},{"name":"Other"}]', 'utf8');
+  const original = fs.readFileSync(file);
+  withLimit('MAX_ROWS', 1, () => assert.throws(() => analyze(file, null, ['name'], ['Petro'], []), /лимит записей/));
+  withLimit('MAX_INPUT_BYTES', 2, () => assert.throws(() => analyze(file, null, ['name'], ['Petro'], []), /превышает лимит/));
+  const proc = runScript('table_index.mjs', [file, '--name-column', 'name', '--variant', 'Petro', '--out', file]);
+  assert.equal(proc.status, 2);
+  assert.deepEqual(fs.readFileSync(file), original);
+});
+
+test('test_json_cli_creates_result_with_source_location', (t) => {
+  const { directory } = setup(t);
+  const file = jsonFile(directory);
+  fs.writeFileSync(file, '{"registry":[{"name":"Child","father":"Petro","link":"https://example.org/entry/1"}]}', 'utf8');
+  const out = path.join(directory, 'result.json');
+  const proc = runScript('table_index.mjs', [file, '--records-key', 'registry', '--name-column', 'name', '--name-column', 'father',
+    '--variant', 'Petro', '--out', out]);
+  assert.equal(proc.status, 0, proc.stderr);
+  const [hit] = JSON.parse(fs.readFileSync(out, 'utf8')).ungrouped_matches;
+  assert.deepEqual([hit.record_index, hit.matched_columns], [0, ['father']]);
+  assert.equal(hit.values.link, 'https://example.org/entry/1');
+});
+
+test('test_trailing_empty_csv_cells_are_not_columns', (t) => {
+  const { file } = setup(t);
+  fs.writeFileSync(file, 'имя,запись,\nПетров,10,\nИванов,11, \n', 'utf8');
+  assert.deepEqual(analyze(file, null, ['имя'], ['петров'], []).ungrouped_matches[0].values, { имя: 'Петров', запись: '10' });
+  fs.writeFileSync(file, 'имя,запись\nПетров,10,,\n', 'utf8');
+  assert.equal(analyze(file, null, ['имя'], ['петров'], []).ungrouped_matches[0].row, 2);
+  fs.writeFileSync(file, 'имя,запись,\nПетров,10,лишнее\n', 'utf8');
+  assert.throws(() => analyze(file, null, ['имя'], ['петров'], []), /строка 2: полей больше/);
+  fs.writeFileSync(file, 'имя,,запись\nПетров,,10\n', 'utf8');
+  assert.throws(() => analyze(file, null, ['имя'], ['петров'], []), /непустыми/);
+});
+
+test('test_trailing_formatted_empty_xlsx_cells_are_not_columns', (t) => {
+  const { book } = setup(t);
+  // Оформленная пустая ячейка C1/C2 и пробелы в D2 — не столбцы.
+  const formatted = (extra) => (rows) => {
+    rows[0].push({ r: 'C1', xml: '' });
+    rows[1].push({ r: 'C2', xml: '' }, { r: 'D2', t: 'inlineStr', xml: '<is><t>  </t></is>' }, ...extra);
+    return rows;
+  };
+  fs.writeFileSync(book, xlsx({ Лист: [['имя', 'запись'], ['Петров', '10']] }, { edit: formatted([]) }));
+  assert.deepEqual(analyze(book, null, ['имя'], ['петров'], []).ungrouped_matches[0].values, { имя: 'Петров', запись: '10' });
+  fs.writeFileSync(book, xlsx({ Лист: [['имя', 'запись'], ['Петров', '10']] },
+    { edit: formatted([{ r: 'E2', t: 'inlineStr', xml: '<is><t>лишнее</t></is>' }]) }));
+  assert.throws(() => analyze(book, null, ['имя'], ['петров'], []), /строка 2: полей больше/);
+});

@@ -7,7 +7,7 @@ import { test } from 'node:test';
 
 import { browserImport, compilePatterns } from '../scripts/familysearch.mjs';
 import * as gwar from '../scripts/gwar.mjs';
-import { readRegister, register } from '../scripts/register_search.mjs';
+import { readRegister, register, saveRegister } from '../scripts/register_search.mjs';
 import { SourceClient, SourceError, readJson, saveJson } from '../scripts/research_common.mjs';
 import { FakeClient, captureIo, initCase, runScript, sampleFragment, tempDir } from './helpers.mjs';
 
@@ -209,4 +209,126 @@ test('test_public_http_request_has_no_authorization_header', async () => {
   await client.request('/test');
   assert.equal(request.headers.Authorization, undefined);
   assert.equal(request.headers.Cookie, undefined);
+});
+
+// --- Субъект записи, несколько расположений одной строки и обогащение ссылок (upstream 1.80) ---
+
+const locationsOf = (...pages) => pages.map((page) => ({ page_url: page.url, image_url: page.rows[0].image_url ?? '', scope: page.scope }));
+
+test('test_record_ark_belongs_to_the_row_subject', (t) => {
+  const { fragment } = context(t);
+  const mother = { name: 'Mira Other', label: 'Mother' };
+  const child = { name: 'Anna Example', label: 'Primary' };
+  const namesake = { name: child.name, label: 'Witness' };
+  for (const [people, expected] of [[[mother], 'principal'], [[mother, child], 'observed-2'], [[namesake], 'principal'],
+    [[namesake, child], 'observed-2'], [[mother, { name: child.name }], 'observed-2']]) {
+    const row = { name: child.name, url: 'https://www.familysearch.org/ark:/61903/1:1:TEST-ROW', text: 'Baptism', people };
+    saveJson(fragment, snapshot({ rows: [row] }));
+    const result = browserImport([fragment], compilePatterns(null, ['Example']));
+    assert.deepEqual((result.hits.Example ?? []).filter((hit) => hit.principal).map((hit) => hit.pid), [expected], JSON.stringify(people));
+    const { persons } = result.candidates[0].record;
+    assert.deepEqual(Object.entries(persons).filter(([, person]) => person.ark === 'TEST-ROW').map(([pid]) => pid), [expected]);
+    assert.deepEqual(Object.entries(persons).filter(([pid]) => pid.startsWith('observed-')).map(([, person]) => [person.name, person.indexed_label]),
+      people.map((person) => [person.name, person.label ?? '']));
+    assert.equal(Object.keys(persons).length, people.length + (expected === 'principal' ? 1 : 0));
+  }
+});
+
+test('test_registration_keeps_search_and_image_locations_for_one_row', async (t) => {
+  const { directory, fragment } = context(t);
+  const search = sampleFragment();
+  const image = snapshot({ rows: [{ ...search.rows[0], image_url: IMAGE_URL }] });
+  const imageFile = path.join(directory, 'image.json');
+  saveJson(fragment, search);
+  saveJson(imageFile, image);
+  const result = browserImport([fragment, imageFile, imageFile], compilePatterns(null, ['Sidorov']));
+  assert.equal(result.hits.Sidorov.length, 1);
+  assert.equal(browserImport([imageFile, fragment], []).candidates.length, 1);
+  const output = path.join(directory, 'analysis.json');
+  saveJson(output, result);
+  const kase = initCase(directory, 'Проверить запись');
+  assert.equal((await register(kase, output, 'goal')).added_artifacts, 1);
+  const [, rows] = readRegister(path.join(kase, 'artifact-register.csv'), 'artifact_id');
+  assert.deepEqual(JSON.parse(rows[0].archival_reference).locations, locationsOf(search, image));
+});
+
+test('test_later_import_enriches_only_generated_citations_and_is_idempotent', async (t) => {
+  const { directory, fragment } = context(t);
+  const search = sampleFragment();
+  const image = snapshot({ rows: [{ ...search.rows[0], image_url: IMAGE_URL }] });
+  const imageFile = path.join(directory, 'image.json');
+  const output = path.join(directory, 'analysis.json');
+  saveJson(fragment, search);
+  saveJson(imageFile, image);
+  const patterns = compilePatterns(null, ['Sidorov']);
+  saveJson(output, browserImport([fragment], patterns));
+  const kase = initCase(directory, 'Проверить запись');
+  assert.equal((await register(kase, output, 'goal')).added_artifacts, 1);
+  const file = path.join(kase, 'artifact-register.csv');
+  let [fields, rows] = readRegister(file, 'artifact_id');
+  assert.ok(fields.includes('source_url_or_path'));
+  Object.assign(rows[0], { status: 'single-source', directness: 'direct', originality: 'image-of-original',
+    independence_group: 'reviewed-source', provenance_level: 'reviewed' });
+  saveRegister(file, fields, rows);
+  const without = (row) => Object.fromEntries(Object.entries(row).filter(([key]) => key !== 'archival_reference'));
+  const protectedRow = without(rows[0]);
+  const folder = path.join(kase, 'sources', 'familysearch');
+  const snapshotFile = path.join(folder, fs.readdirSync(folder).find((name) => name.endsWith('.json')));
+  const sourceBytes = fs.readFileSync(snapshotFile);
+
+  saveJson(output, browserImport([imageFile], patterns));
+  assert.equal((await register(kase, output, 'goal')).added_artifacts, 0);
+  [, rows] = readRegister(file, 'artifact_id');
+  assert.equal(rows.length, 1);
+  assert.deepEqual(without(rows[0]), protectedRow);
+  assert.deepEqual(JSON.parse(rows[0].archival_reference).locations, locationsOf(search, image));
+  assert.deepEqual(fs.readFileSync(snapshotFile), sourceBytes);
+  const enriched = rows[0].archival_reference;
+  assert.equal((await register(kase, output, 'goal')).added_artifacts, 0);
+  [, rows] = readRegister(file, 'artifact_id');
+  assert.equal(rows[0].archival_reference, enriched);
+
+  saveJson(output, browserImport([fragment], patterns));
+  const annotated = JSON.parse(enriched);
+  annotated.locations[0].annotation = 'page checked by hand';
+  for (const manual of [JSON.stringify(annotated), '{"RID": "TEST-ROW", "locations": [{"image_url": {"note": "keep"}}]}',
+    'Manual archival citation', '{"custom": "legacy citation"}', '{"RID": "TEST-ROW", "locations": [], "annotation": "keep"}']) {
+    rows[0].archival_reference = manual;
+    saveRegister(file, fields, rows);
+    assert.equal((await register(kase, output, 'goal')).added_artifacts, 0, manual);
+    [, rows] = readRegister(file, 'artifact_id');
+    assert.equal(rows[0].archival_reference, manual);
+    assert.deepEqual(fs.readFileSync(snapshotFile), sourceBytes);
+  }
+
+  search.rows[0].text += ' Revised source text.';
+  saveJson(fragment, search);
+  saveJson(output, browserImport([fragment], patterns));
+  assert.equal((await register(kase, output, 'goal')).added_artifacts, 1);
+  const [, versions] = readRegister(file, 'artifact_id');
+  assert.equal(versions.length, 2);
+  assert.deepEqual(versions[0], rows[0]);
+  assert.deepEqual(fs.readFileSync(snapshotFile), sourceBytes);
+});
+
+test('test_missing_image_locator_does_not_hide_conflicting_images', async (t) => {
+  const { directory, fragment } = context(t);
+  const search = sampleFragment();
+  saveJson(fragment, search);
+  const files = [1, 2].map((number) => {
+    const file = path.join(directory, `image${number}.json`);
+    saveJson(file, snapshot({ rows: [{ ...search.rows[0], image_url: IMAGE_URL + number }] }));
+    return file;
+  });
+  for (const group of [[fragment, ...files], [files[0], fragment, files[1]]]) assert.throws(() => browserImport(group, []), SourceError);
+  const output = path.join(directory, 'analysis.json');
+  for (const [order, expected] of [[[0, null, 1], [1, 1, 2]], [[null, 0, 1], [1, 1, 2]], [[0, 1, null], [1, 2, 3]], [[1, 0, null], [1, 2, 3]]]) {
+    const kase = path.join(directory, JSON.stringify(order).replace(/[^\w]/g, '_'));
+    const init = runScript('init_case.mjs', ['--case-dir', kase, '--research-question', 'Проверить запись']);
+    assert.equal(init.status, 0, init.stderr);
+    for (const [step, index] of order.entries()) {
+      saveJson(output, browserImport([index === null ? fragment : files[index]], []));
+      assert.deepEqual((await register(kase, output, 'goal')).artifact_ids, [`A-${String(expected[step]).padStart(4, '0')}`], JSON.stringify(order));
+    }
+  }
 });

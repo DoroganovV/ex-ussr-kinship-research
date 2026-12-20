@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { ArgumentParser, runMain } from './cli.mjs';
-import { compareStrings, roundHalfEven } from './py_compat.mjs';
+import { compareStrings, dumps, roundHalfEven } from './py_compat.mjs';
 import { expandUser } from './research_common.mjs';
 
 const IMAGE_SUFFIXES = new Set(['.jpg', '.jpeg', '.png', '.tif', '.tiff']);
@@ -59,6 +59,36 @@ function crop(image, left, top, right, bottom) {
     image.data.copy(data, y * width, (top + y) * image.width + left, (top + y) * image.width + right);
   }
   return { data, width, height };
+}
+
+// Пропуски номеров в именах файлов, без выводов об архивных пропусках.
+export function auditFrames(directory, first, last) {
+  const unnumbered = [];
+  const frames = selectFrames(directory, first, last, unnumbered);
+  const byNumber = new Map();
+  for (const file of frames) {
+    const number = frameNumber(file);
+    if (!byNumber.has(number)) byNumber.set(number, []);
+    byNumber.get(number).push(path.basename(file));
+  }
+  const numbers = [...byNumber.keys()].sort((a, b) => a - b);
+  const missing = [];
+  let next = first;
+  for (const number of numbers) {
+    if (number > next) missing.push([next, number - 1]);
+    next = number + 1;
+  }
+  if (next <= last) missing.push([next, last]);
+  return {
+    directory,
+    requested_filename_numbers: [first, last],
+    numbered_files: frames.length,
+    missing_filename_number_ranges: missing,
+    duplicate_filename_numbers: numbers.filter((number) => byNumber.get(number).length > 1)
+      .map((number) => ({ number, filenames: byNumber.get(number) })),
+    unnumbered_image_files: unnumbered.map((file) => path.basename(file)),
+    limitation: 'Filename numbers only; no claim about archival pages, image contents or completeness.',
+  };
 }
 
 // Положительный угол — против часовой стрелки, как у Image.rotate в Pillow.
@@ -184,7 +214,8 @@ async function buildSheets(sharp, frames, options, outDir, onSheet, openSheet) {
       const rows = [];
       for (current of chunk) {
         const strip = await makeStrip(sharp, current, box, half, degrees, width, contrast);
-        const rowHeight = strip.height + 4;
+        // Место для цифр номера, даже если вырезка высотой в несколько пикселей.
+        const rowHeight = Math.max(20, strip.height + 4);
         const row = Buffer.alloc(sheetWidth * rowHeight, 255);
         for (let y = 0; y < strip.height; y += 1) {
           strip.data.copy(row, y * sheetWidth + LABEL_WIDTH, y * width, (y + 1) * width);
@@ -223,8 +254,9 @@ function parseOptions(argv) {
     return parseInt(text, 10);
   };
   parser.addArgument({ name: 'directory', help: 'Папка с кадрами; номер кадра — последнее число в имени файла' });
-  parser.addArgument({ flag: '--out', required: true, help: 'Папка для лент (создаётся при необходимости)' });
-  parser.addArgument({ flag: '--box', type: parseBox, required: true, help: 'Область графы долями кадра после поворота: x0,y0,x1,y1' });
+  parser.addArgument({ flag: '--out', help: 'Папка для лент (создаётся при необходимости)' });
+  parser.addArgument({ flag: '--box', type: parseBox, help: 'Область графы долями кадра после поворота: x0,y0,x1,y1' });
+  parser.addArgument({ flag: '--audit-only', action: 'store_true', help: 'Audit filename numbers within explicit bounds without creating montage sheets' });
   parser.addArgument({ flag: '--first', type: integer, help: 'Первый номер кадра' });
   parser.addArgument({ flag: '--last', type: integer, help: 'Последний номер кадра' });
   parser.addArgument({ flag: '--half', choices: ['none', 'left', 'right', 'auto'], default: 'none', help: 'Половина разворота; auto берёт правую половину у альбомных кадров' });
@@ -240,17 +272,39 @@ export async function main(argv, deps = {}) {
   const stdout = deps.stdout ?? ((text) => process.stdout.write(text));
   const stderr = deps.stderr ?? ((text) => process.stderr.write(text));
   const args = parseOptions(argv);
+  const directory = expandUser(args.directory);
+  if (!fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
+    stderr(`Ошибка: папка не найдена: ${directory}\n`);
+    return 2;
+  }
+  if (args.audit_only) {
+    if (args.first == null || args.last == null || args.first < 0 || args.last < args.first) {
+      stderr('Error: --audit-only requires nonnegative --first and --last in ascending order\n');
+      return 2;
+    }
+    if (args.out != null || args.box != null) {
+      stderr('Error: --out and --box cannot be used with --audit-only\n');
+      return 2;
+    }
+    try {
+      stdout(dumps(auditFrames(directory, args.first, args.last), { indent: 2 }) + '\n');
+    } catch (error) {
+      if (!error.code) throw error;
+      stderr(`Ошибка: ${error.message}\n`);
+      return 2;
+    }
+    return 0;
+  }
+  if (args.out == null || args.box == null) {
+    stderr('Error: creating montage sheets requires --out and --box\n');
+    return 2;
+  }
   const sharp = (await import('sharp').catch(() => null))?.default;
   if (!sharp) {
     stderr('Ошибка: нужен sharp (npm install в папке навыка)\n');
     return 2;
   }
   sharp.cache(false);
-  const directory = expandUser(args.directory);
-  if (!fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
-    stderr(`Ошибка: папка не найдена: ${directory}\n`);
-    return 2;
-  }
   if (args.per_sheet < 1 || args.width < 50) {
     stderr('Ошибка: --per-sheet должно быть ≥ 1, --width ≥ 50\n');
     return 2;

@@ -26,7 +26,7 @@ export class ArgumentParser {
   }
 
   addArgument(spec) {
-    const argument = { ...spec, dest: (spec.flag ?? spec.name).replace(/^-+/, '').replaceAll('-', '_') };
+    const argument = { ...spec, dest: spec.dest ?? (spec.flag ?? spec.name).replace(/^-+/, '').replaceAll('-', '_') };
     (spec.flag ? this.options : this.positionals).push(argument);
     return argument;
   }
@@ -74,11 +74,13 @@ export class ArgumentParser {
   }
 
   findOption(flag) {
-    const exact = this.options.find((option) => option.flag === flag);
+    // aliases: другие имена того же флага, как add_argument("--query", "--text").
+    const names = (option) => [option.flag, ...(option.aliases ?? [])];
+    const exact = this.options.find((option) => names(option).includes(flag));
     if (exact || !this.allowAbbrev) return exact;
-    const matches = this.options.filter((option) => option.flag.startsWith(flag));
-    if (matches.length > 1) this.error(`ambiguous option: ${flag} could match ${matches.map((o) => o.flag).join(', ')}`);
-    return matches[0];
+    const matched = this.options.flatMap((option) => names(option).filter((name) => name.startsWith(flag)).map((name) => [name, option]));
+    if (new Set(matched.map(([, option]) => option)).size > 1) this.error(`ambiguous option: ${flag} could match ${matched.map(([name]) => name).join(', ')}`);
+    return matched[0]?.[1];
   }
 
   convert(argument, text) {
@@ -161,9 +163,9 @@ export class ArgumentParser {
     const missing = this.options.filter((option) => option.required && !seen.has(option)).map((option) => option.flag);
     let position = 0;
     for (const positional of this.positionals) {
-      if (positional.nargs === '+') {
-        if (position >= values.length) missing.push(positional.name);
-        result[positional.dest] = values.slice(position);
+      if (positional.nargs === '+' || positional.nargs === '*') {
+        if (positional.nargs === '+' && position >= values.length) missing.push(positional.name);
+        result[positional.dest] = values.slice(position).map((value) => this.convert(positional, value));
         position = values.length;
       } else if (position < values.length) {
         result[positional.dest] = this.convert(positional, values[position]);

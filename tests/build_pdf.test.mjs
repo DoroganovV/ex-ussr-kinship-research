@@ -16,7 +16,8 @@ test('test_english_prose_and_identifiers_are_allowed', () => {
 });
 
 test('test_unfilled_placeholders_are_rejected', () => {
-  for (const source of ['<p><Name></p>', '<p><ФИО></p>', '<p>&lt;' + 'x'.repeat(400) + '&gt;</p>']) {
+  for (const source of ['<p><Name></p>', '<p><ФИО></p>', '<p>&lt;' + 'x'.repeat(400) + '&gt;</p>',
+    '<title>&lt;Report title&gt;</title>']) {
     const [problems] = inspectHtml(source, 'report.html');
     assert.ok(problems.length, source.slice(0, 30));
   }

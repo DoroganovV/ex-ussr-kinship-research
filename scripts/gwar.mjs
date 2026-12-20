@@ -15,8 +15,10 @@ import { XmlError, iterElements, parseXml } from './xml_lite.mjs';
 
 export const BASE = 'https://gwar.mil.ru';
 export const KINDS = { reports: 'chelovek_donesenie', hospitals: 'chelovek_gospital', awards: 'chelovek_nagrazhdenie', pows: 'chelovek_plen' };
+export const DOCUMENT_INDEX = 'gwar_document';
+export const DOCUMENT_ENTITY = 'document';
 
-export function sourceClient() {
+export function sourceClient(referer = '/heroes/') {
   // Дополнительные сертификаты действуют только на этот клиент, а не на системное хранилище.
   const folder = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ca');
   const ca = [...tls.rootCertificates];
@@ -27,11 +29,11 @@ export function sourceClient() {
     }
     ca.push(fs.readFileSync(file, 'utf8'));
   }
-  return new SourceClient(BASE, { ca, referer: BASE + '/heroes/' });
+  return new SourceClient(BASE, { ca, referer: BASE + referer });
 }
 
 const queryBody = (fields, offset, size, entities, builder) => ({
-  indices: ['gwar'], entities, queryFields: fields, filterFields: {}, facetField: null, from: offset, size, builderType: builder,
+  indices: [builder === 'Documents' ? DOCUMENT_INDEX : 'gwar'], entities, queryFields: fields, filterFields: {}, facetField: null, from: offset, size, builderType: builder,
 });
 
 async function fetchPage(client, fields, offset, size, entities, builder = 'Heroes') {
@@ -51,16 +53,31 @@ async function fetchPage(client, fields, offset, size, entities, builder = 'Hero
   return [box.hits, total];
 }
 
-const hitKey = (hit) => ['_index', '_type', '_id'].map((field) => pyStr(get(hit, field, ''))).join('|');
+export const hitKey = (hit) => ['_index', '_type', '_id'].map((field) => pyStr(get(hit, field, ''))).join('|');
 
-export async function collect(client, fields, entities, limit, checkpoint = null) {
-  const identity = { source: 'gwar', query: fields, entities };
+export const isDocumentIndex = (index) => typeof index === 'string' && (index === DOCUMENT_INDEX || index.startsWith(DOCUMENT_INDEX + '_'));
+
+export async function collect(client, rawFields, entities, limit, checkpoint = null, { builder = 'Heroes', legacyFields = null } = {}) {
+  let fields = rawFields;
+  const queryIdentity = (query) => {
+    const value = { source: 'gwar', query, entities };
+    if (builder !== 'Heroes') value.builder = builder;
+    return value;
+  };
+  let identity = queryIdentity(fields);
   let state = {
     ...identity, fingerprint: fingerprint(identity), total: null, hits: [], next_offset: 0,
     started_at: timestamp(), captured_at: timestamp(), coverage: { complete: false },
   };
   if (checkpoint && fs.existsSync(checkpoint)) {
     state = readJson(checkpoint);
+    if (get(state, 'fingerprint') !== fingerprint(identity) && truthy(legacyFields) && !isDeepStrictEqual(legacyFields, fields)
+      && get(state, 'fingerprint') === fingerprint(queryIdentity(legacyFields))) {
+      // Точка, начатая до обрезки пробелов в значениях, продолжает свой запрос,
+      // чтобы один файл не смешивал страницы двух разных запросов.
+      fields = legacyFields;
+      identity = queryIdentity(legacyFields);
+    }
     if (get(state, 'fingerprint') !== fingerprint(identity)) throw new SourceError('Сохранённая выдача GWAR относится к другому запросу.');
     if (!Array.isArray(get(state, 'hits')) || !Number.isInteger(get(state, 'next_offset'))) throw new SourceError('Некорректное состояние выдачи GWAR.');
     if (limit < state.hits.length) throw new SourceError('Лимит меньше уже сохранённой выдачи; выберите другой файл или прежний лимит.');
@@ -71,10 +88,11 @@ export async function collect(client, fields, entities, limit, checkpoint = null
   let incompleteReason = '';
   const pending = () => state.total === null || state.next_offset < state.total;
   try {
-    if (pending()) await client.request('/heroes/', null, false);
+    const sessionPath = builder === 'Documents' ? '/documents/' : '/heroes/';
+    if (pending()) await client.request(sessionPath, null, false);
     while (hits.size < limit && pending()) {
       const requestedSize = Math.min(1000, limit - hits.size);
-      const [page, total] = await fetchPage(client, fields, state.next_offset, requestedSize, entities);
+      const [page, total] = await fetchPage(client, fields, state.next_offset, requestedSize, entities, builder);
       if (page.length > requestedSize) throw new SourceError('GWAR вернул больше запрошенного объёма; проверьте формат API.');
       if (state.total !== null && state.total !== total) throw new SourceError('Число результатов GWAR изменилось; проверьте выдачу новым запросом.');
       state.total = total;
@@ -196,7 +214,8 @@ export function savedCards(states) {
   const cards = new Map();
   const inputs = [];
   for (const [name, state] of states) {
-    if (!isDict(state) || get(state, 'source', 'gwar') !== 'gwar' || !Array.isArray(get(state, 'hits'))) {
+    if (!isDict(state) || get(state, 'source', 'gwar') !== 'gwar' || get(state, 'builder', 'Heroes') !== 'Heroes'
+      || !Array.isArray(get(state, 'hits'))) {
       throw new SourceError(`${name}: это не выдача gwar.mjs search/volost.`);
     }
     const coverage = get(state, 'coverage');
@@ -205,6 +224,9 @@ export function savedCards(states) {
     for (const hit of state.hits) {
       if (!isDict(hit) || !truthy(get(hit, '_id')) || !isDict(get(hit, '_source'))) {
         throw new SourceError(`${name}: карточка GWAR без ID или исходных полей.`);
+      }
+      if (get(hit, '_type') === DOCUMENT_ENTITY || isDocumentIndex(get(hit, '_index'))) {
+        throw new SourceError(`${name}: это не выдача gwar.mjs search/volost.`);
       }
       const key = hitKey(hit);
       if (cards.has(key) && !isDeepStrictEqual(cards.get(key)._source, hit._source)) {
@@ -328,10 +350,47 @@ function parser() {
   names.addArgument({ flag: '--input', nargs: '+', required: true, help: 'JSON-выдачи search/volost' });
   names.addArgument({ flag: '--target', help: 'Фамилия, с которой сравнить написания' });
   names.addArgument({ flag: '--out', help: 'JSON вне папки навыка; без него вывод в консоль' });
+  const docs = root.addParser('documents', { help: 'Поиск документов Первой мировой (builderType=Documents)' });
+  docs.addArgument({ flag: '--query', aliases: ['--text'], help: 'Поисковый запрос по названию документа (document_name)' });
+  docs.addArgument({ flag: '--fond', help: 'Номер фонда (fund)' });
+  docs.addArgument({ flag: '--opis', help: 'Номер описи (opis)' });
+  docs.addArgument({ flag: '--delo', help: 'Номер дела (box)' });
+  docs.addArgument({ flag: '--max-records', type: positive, default: 1000 });
+  docs.addArgument({ flag: '--out', required: true, help: 'JSON вне папки навыка; также контрольная точка' });
   const page = root.addParser('page', { help: 'Найти скан и координаты строк по pages_id' });
   page.addArgument({ flag: '--pages', nargs: '+', type: positive, required: true });
   page.addArgument({ flag: '--out', required: true });
   return root;
+}
+
+// 0 — полная выдача; 3 — сохранена неполная выдача; 1 — ошибка без пригодного результата.
+export function exitCode(result, stderr = (text) => process.stderr.write(text)) {
+  if (result.coverage.complete) return 0;
+  const blocked = get(result, 'blocked');
+  if (truthy(blocked)) {
+    stderr('Ошибка: ' + blocked.message + '\n');
+    if (!truthy(get(result, 'hits'))) return 1;
+  }
+  stderr('Выдача неполная, сохранённое можно использовать и продолжить: '
+    + (get(result.coverage, 'reason') || (truthy(blocked) ? 'сбой источника после сохранённых страниц' : 'см. coverage')) + '\n');
+  return 3;
+}
+
+// Заполненные аргументы → поля запроса; пустое значение не должно запрашивать весь каталог.
+function queryFields(args, mapping) {
+  const values = Object.entries(mapping).map(([key, field]) => [field, pyStrip(pyStr(args[key] || ''))]);
+  return Object.fromEntries(values.filter(([, value]) => value));
+}
+
+// Поля в прежнем виде (без обрезки), чтобы продолжить их контрольные точки.
+const untrimmedFields = (args, mapping) => Object.fromEntries(Object.entries(mapping).filter(([key]) => args[key]).map(([key, field]) => [field, args[key]]));
+
+const DOCUMENT_ARGUMENTS = { query: 'document_name', fond: 'fund', opis: 'opis', delo: 'box' };
+
+function documentFields(args) {
+  const fields = queryFields(args, DOCUMENT_ARGUMENTS);
+  if (!Object.keys(fields).length) throw new SourceError('Укажите --query, --fond, --opis или --delo.');
+  return fields;
 }
 
 export async function main(argv, { sourceClient: makeClient = sourceClient, stdout, stderr = (text) => process.stderr.write(text) } = {}) {
@@ -345,29 +404,37 @@ export async function main(argv, { sourceClient: makeClient = sourceClient, stdo
       const compare = args.command === 'places' ? places : surnames;
       const result = compare(args.input.map((name) => [name, readJson(name)]), args.target);
       outputJson(result, out, stdout);
-      return result.coverage.complete ? 0 : 1;
+      return exitCode(result, stderr);
     }
     const file = outsideSkill(args.out);
     let result;
     if (args.command === 'page') {
       result = await pages(makeClient(), args.pages);
       outputJson(result, file);
+    } else if (args.command === 'documents') {
+      const fields = documentFields(args);
+      result = await stateLock(file + '.lock', () => collect(makeClient('/documents/'), fields, [DOCUMENT_ENTITY], args.max_records, file,
+        { builder: 'Documents', legacyFields: untrimmedFields(args, DOCUMENT_ARGUMENTS) }));
     } else {
       let fields;
+      let mapping;
       if (args.command === 'volost') {
-        fields = { birth_place_volost: args.volost, birth_place_gubernia: args.gubernia };
+        mapping = { volost: 'birth_place_volost', gubernia: 'birth_place_gubernia' };
+        fields = queryFields(args, mapping);
+        if (Object.keys(fields).length < Object.keys(mapping).length) throw new SourceError('Укажите волость и губернию.');
       } else {
-        const mapping = {
+        mapping = {
           surname: 'last_name', given: 'first_name', patronymic: 'middle_name', event_place: 'event_place',
           regiment: 'military_unit_name', birth_place: 'birth_place', gubernia: 'birth_place_gubernia',
         };
-        fields = Object.fromEntries(Object.entries(mapping).filter(([key]) => args[key]).map(([key, field]) => [field, args[key]]));
+        fields = queryFields(args, mapping);
         if (!Object.keys(fields).length) throw new SourceError('Укажите имя, местность или воинскую часть.');
       }
       const kinds = args.kind.includes('all') ? Object.keys(KINDS) : [...new Set(args.kind)];
-      result = await stateLock(file + '.lock', () => collect(makeClient(), fields, kinds.map((kind) => KINDS[kind]), args.max_records, file));
+      result = await stateLock(file + '.lock', () => collect(makeClient(), fields, kinds.map((kind) => KINDS[kind]), args.max_records, file,
+        { legacyFields: untrimmedFields(args, mapping) }));
     }
-    return result.coverage.complete ? 0 : 1;
+    return exitCode(result, stderr);
   } catch (error) {
     stderr('Ошибка: ' + (error instanceof SourceError ? error.message : 'Некорректный файл или ошибка локального ввода/вывода.') + '\n');
     return 1;

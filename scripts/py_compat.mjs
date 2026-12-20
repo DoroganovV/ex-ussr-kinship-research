@@ -115,7 +115,12 @@ export function dumps(value, { indent = null, sortKeys = false, separators = nul
   return render(value, 0);
 }
 
-function csvRecords(text) {
+// strict=True: кавычка без запятой после закрывающей и конец данных в кавычках — ошибка.
+function csvError(message) {
+  return Object.assign(new Error(message), { csvError: true });
+}
+
+export function csvRecords(text, { strict = false } = {}) {
   const records = [];
   let record = [];
   let field = '';
@@ -148,7 +153,9 @@ function csvRecords(text) {
         } else field += char;
       }
     } else if (state === 'quote-in-quoted') {
-      if (char === '"') { field += '"'; state = 'quoted'; } else if (char === ',') { endField(); state = 'start'; } else { field += char; state = 'field'; }
+      if (char === '"') { field += '"'; state = 'quoted'; } else if (char === ',') { endField(); state = 'start'; } else if (strict) {
+        throw csvError(`',' expected after '"'`);
+      } else { field += char; state = 'field'; }
     } else if (char === ',') {
       endField();
       state = 'start';
@@ -160,13 +167,14 @@ function csvRecords(text) {
       state = 'field';
     }
   }
+  if (strict && state === 'quoted') throw csvError('unexpected end of data');
   if (field !== '' || record.length > 0 || quotedField) endRecord();
   return records;
 }
 
 // csv.DictReader: extra — лишние поля (ключ None в Python), недостающие равны null.
-export function dictReader(text) {
-  const records = csvRecords(text);
+export function dictReader(text, options = {}) {
+  const records = csvRecords(text, options);
   if (records.length === 0) return { fieldnames: null, rows: [] };
   const fieldnames = records[0].fields;
   const rows = [];
@@ -180,11 +188,11 @@ export function dictReader(text) {
   return { fieldnames, rows };
 }
 
-export function writeCsv(fieldnames, rows) {
+export function writeCsv(fieldnames, rows, { lineTerminator = '\r\n' } = {}) {
   const cell = (value) => (/[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value);
   const line = (values) => (values.length === 1 && values[0] === '' ? '""' : values.map(cell).join(','));
   return [line(fieldnames), ...rows.map((row) => line(fieldnames.map((name) => row[name] ?? '')))]
-    .map((text) => text + '\r\n').join('');
+    .map((text) => text + lineTerminator).join('');
 }
 
 export function urlsplit(value) {

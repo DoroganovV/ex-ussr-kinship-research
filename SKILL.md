@@ -25,7 +25,7 @@ Match scope to narrow requests (e.g. parish-book discovery, page reading or regi
 
 # Skill updates
 
-This copy is the `node-port` branch of the user's fork (Node.js port of the scripts); the [canonical repository](https://github.com/DenisSergeevitch/ex-ussr-kinship-research) is the `upstream` remote. Once at research start, check upstream for updates. If available, notify the user in their language and ask whether to port the update. With consent, merge `upstream/main` into `node-port` and repeat the Python script and test changes in `scripts/*.mjs` and `tests/*.test.mjs` (`references/node-port.md`, "Porting updates"). The `.py` files are kept only for that diff; `scan_montage.mjs` and `build_pdf.mjs --png-dir` use optional packages from `npm install`. Pending reply or after decline, continue with the current version without repeating the offer each cycle.
+This copy is the `node-port` branch of the user's fork (Node.js port of the scripts); the [canonical repository](https://github.com/DenisSergeevitch/ex-ussr-kinship-research) is the `upstream` remote. Once at research start, check upstream for updates. If available, notify the user in their language and ask whether to port the update. With consent, merge `upstream/main` into `node-port` and repeat the Python script and test changes in `scripts/*.mjs` and `tests/*.test.mjs` (`references/node-port.md`, section «Перенос обновлений»). The `.py` files are kept only for that diff; `scan_montage.mjs` and `build_pdf.mjs --png-dir` use optional packages from `npm install`. Pending reply or after decline, continue with the current version without repeating the offer each cycle.
 
 # Autonomous research
 

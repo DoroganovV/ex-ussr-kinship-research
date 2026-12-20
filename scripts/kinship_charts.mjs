@@ -14,7 +14,7 @@ import path from 'node:path';
 import { duplicateIds, readCsv } from './audit_evidence.mjs';
 import { ArgumentParser, runMain } from './cli.mjs';
 import { casefold, compareStrings, escapeHtml, pySplit, pyStrip, quote, urlsplit } from './py_compat.mjs';
-import { SourceError, atomicBytes, outsideSkill } from './research_common.mjs';
+import { PyValueError, SourceError, checkPrivateOutput, checkedDirectory, expandUser, outsideSkill, privateBytes } from './research_common.mjs';
 
 const MAX_GENERATIONS = 12;
 export const CHARTS = ['pedigree-landscape', 'pedigree-portrait', 'fan', 'hourglass', 'descendancy'];
@@ -33,13 +33,44 @@ const STYLE = { // stroke, fill
   root: ['#242323', '#ffffff'],
 };
 const LEGEND = {
-  ru: { corroborated: 'подтверждено', 'single-source': 'один источник', hypothesis: 'гипотеза',
+  ru: {
+    corroborated: 'подтверждено', 'single-source': 'один источник', hypothesis: 'гипотеза',
     generation: 'ПОКОЛЕНИЕ', ancestors: 'ПРЕДКИ ↑', descendants: 'ПОТОМКИ ↓',
-    paternal: '← ветвь родителя', maternal: 'ветвь родителя →' },
-  en: { corroborated: 'corroborated', 'single-source': 'single source', hypothesis: 'hypothesis',
+    paternal: '← ветвь родителя', maternal: 'ветвь родителя →',
+    'pedigree-landscape': 'Родословная (альбомная)', 'pedigree-portrait': 'Родословная (портретная)',
+    fan: 'Веерная диаграмма', hourglass: 'Песочные часы', descendancy: 'Дерево потомков',
+    'unknown-nature': 'характер связи неизвестен',
+    neutral: 'Порядок ветвей нейтральный; parent-of не устанавливает пол или биологическое родство.',
+    'missing-person': '{rid}: отсутствующий участник {a} / {b}; связь не показана',
+    conflict: '{a} → {b}: есть противоречащая строка; связь показана как спорная',
+    'many-parents': '{pid}: больше двух родителей parent-of; расширение этой ветви не показано',
+    cycle: '{a} → {b}: цикл parent-of; ребро не показано',
+    repeat: '{pid}: повторно встречен среди потомков; показан один раз',
+    empty: 'в relationship-register.csv нет ни одной рисуемой связи parent-of: '
+      + 'схемы покажут только корень; заполните реестр связей',
+    isolated: '{pid}: нет связей parent-of в relationship-register.csv; на схемах будет один человек',
+  },
+  en: {
+    corroborated: 'corroborated', 'single-source': 'single source', hypothesis: 'hypothesis',
     generation: 'GENERATION', ancestors: 'ANCESTORS ↑', descendants: 'DESCENDANTS ↓',
-    paternal: '← parent branch', maternal: 'parent branch →' },
+    paternal: '← parent branch', maternal: 'parent branch →',
+    'pedigree-landscape': 'Pedigree chart (landscape)', 'pedigree-portrait': 'Pedigree chart (portrait)',
+    fan: 'Fan chart', hourglass: 'Hourglass chart', descendancy: 'Descendancy chart',
+    'unknown-nature': 'nature unknown',
+    neutral: 'Neutral branch order. A parent-of link does not establish sex or biological parentage.',
+    'missing-person': '{rid}: missing person in {a} / {b}. Link omitted.',
+    conflict: '{a} → {b}: records conflict. The link is shown as disputed.',
+    'many-parents': '{pid}: more than two parent-of links. This branch is not expanded.',
+    cycle: '{a} → {b}: parent-of cycle. Link omitted.',
+    repeat: '{pid}: repeated descendant shown once.',
+    empty: 'No drawable parent-of links in relationship-register.csv. Only the root is shown. '
+      + 'Fill in the relationship register.',
+    isolated: '{pid}: no parent-of links in relationship-register.csv. Only this person is shown.',
+  },
 };
+// Предупреждение на языке схем (аналог Family.warn).
+const warn = (family, key, fields = {}) => family.warnings.push(
+  LEGEND[family.lang][key].replace(/\{(\w+)\}/g, (_, name) => String(fields[name])));
 const FONT = "system-ui,-apple-system,'Segoe UI','Noto Sans',Arial,sans-serif";
 const RANK = { corroborated: 3, 'single-source': 2, hypothesis: 1 };
 
@@ -133,20 +164,20 @@ export function loadFamily(caseDir, lang = 'ru') {
     people.set(pid, { pid, label: label || pid, years: yearSpan(row, lang) });
     births.set(pid, row.birth_estimate ?? '');
   }
-  const family = { people, parents: new Map(), children: new Map(), spouses: new Map(), nature: new Map(), spouseNature: new Map(), warnings: [] };
+  const family = { people, parents: new Map(), children: new Map(), spouses: new Map(), nature: new Map(), spouseNature: new Map(), warnings: [], lang };
   const contradicted = new Set(relRows.filter((row) => EXCLUDED.has(casefold(row.status))).map(relationKey));
   for (const row of relRows) {
     const [a, b, kind, status] = [row.person_a_id, row.person_b_id, row.relationship_type, casefold(row.status)];
     if (EXCLUDED.has(status)) continue;
     if (!people.has(a) || !people.has(b)) {
-      family.warnings.push(`${row.relationship_id ?? ''}: отсутствующий участник ${a} / ${b}; связь не показана`);
+      warn(family, 'missing-person', { rid: row.relationship_id ?? '', a, b });
       continue;
     }
     const nature = row.biological_legal_household ?? '';
     let strength = STRENGTH[status] ?? 'hypothesis';
     if (contradicted.has(relationKey(row))) {
       strength = 'hypothesis';
-      family.warnings.push(`${a} → ${b}: есть противоречащая строка; связь показана как спорная`);
+      warn(family, 'conflict', { a, b });
     }
     if (kind === 'parent-of') {
       const natures = listIn(family.nature, pairKey(a, b));
@@ -183,7 +214,7 @@ export function ancestorSlots(family, root, generations) {
     const pid = result.get(n)[0];
     const parents = family.parents.get(pid) ?? [];
     if (parents.length > 2) {
-      family.warnings.push(`${pid}: больше двух родителей parent-of; расширение этой ветви не показано`);
+      warn(family, 'many-parents', { pid });
       continue;
     }
     const ordered = [...parents].sort((a, b) => compareStrings(a[0], b[0]) || compareStrings(a[1], b[1]));
@@ -191,7 +222,7 @@ export function ancestorSlots(family, root, generations) {
       const item = ordered[index];
       const ancestors = new Set([...slotPath(n)].map((k) => result.get(k)[0]));
       if (ancestors.has(item[0])) {
-        family.warnings.push(`${pid} → ${item[0]}: цикл parent-of; ребро не показано`);
+        warn(family, 'cycle', { a: pid, b: item[0] });
         return;
       }
       result.set(slot, item);
@@ -201,7 +232,7 @@ export function ancestorSlots(family, root, generations) {
   return result;
 }
 
-const edgeNote = (family, parent, child) => 'parent-of: ' + ((family.nature.get(pairKey(parent, child)) ?? []).join('; ') || 'nature unknown');
+const edgeNote = (family, parent, child) => 'parent-of: ' + ((family.nature.get(pairKey(parent, child)) ?? []).join('; ') || LEGEND[family.lang]['unknown-nature']);
 
 // --- Рисование ---
 
@@ -241,9 +272,10 @@ export function wrapLines(text, width, maxLines) {
 }
 
 class Svg {
-  constructor(width, height, title) {
+  constructor(width, height, chart, lang) {
     this.parts = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${f0(width)} ${f0(height)}" `
-      + `role="img" style="width:100%;height:auto;font-family:${FONT}"><title>${esc(title)}</title>`];
+      + `lang="${lang}" role="img" style="width:100%;height:auto;font-family:${FONT}">`
+      + `<title>${esc(LEGEND[lang][chart])}</title>`];
   }
 
   add(fragment) {
@@ -338,7 +370,7 @@ function pedigreeLandscape(family, nodes, args) {
   const generations = maxGeneration(nodes);
   const width = Math.max((generations - 1) * col + bw + 20, 10 + legendWidth(args.lang));
   const height = maxOf(pos.values()) + row + top + 40;
-  const svg = new Svg(width, height, 'Pedigree chart (landscape)');
+  const svg = new Svg(width, height, 'pedigree-landscape', args.lang);
   for (let g = 1; g <= generations; g += 1) {
     svg.add(`<text x="${10 + (g - 1) * col}" y="20" font-size="11" fill="#8a8480" letter-spacing=".08em">${LEGEND[args.lang].generation} ${g}</text>`);
   }
@@ -365,7 +397,7 @@ function pedigreePortrait(family, nodes, args) {
   const width = Math.max(maxOf(pos.values()) + col + 2 * left, left + legendWidth(args.lang));
   const height = generations * row + 70;
   const yOf = (n) => 20 + (generations - bitLength(n)) * row;
-  const svg = new Svg(width, height, 'Pedigree chart (portrait)');
+  const svg = new Svg(width, height, 'pedigree-portrait', args.lang);
   for (const [n, [, strength]] of nodes) {
     if (n === 1) continue;
     const c = Math.floor(n / 2);
@@ -398,7 +430,7 @@ function fan(family, nodes, args) {
     const [x4, y4] = point(r1, a0);
     return `M${f1(x1)},${f1(y1)} A${r2},${r2} 0 0 1 ${f1(x2)},${f1(y2)} L${f1(x3)},${f1(y3)} A${r1},${r1} 0 0 0 ${f1(x4)},${f1(y4)} Z`;
   };
-  const svg = new Svg(width, height, 'Fan chart');
+  const svg = new Svg(width, height, 'fan', args.lang);
   for (let g = 2; g <= generations; g += 1) {
     const slots = 2 ** (g - 1);
     const [r1, r2] = [r0 + (g - 2) * ring, r0 + (g - 1) * ring];
@@ -459,7 +491,7 @@ export function descendantTree(family, root, generations) {
   const seen = new Set();
   const walk = (pid, level, strength) => {
     if (seen.has(pid)) {
-      family.warnings.push(`${pid}: повторно встречен среди потомков; показан один раз`);
+      warn(family, 'repeat', { pid });
       return;
     }
     seen.add(pid);
@@ -485,7 +517,7 @@ function descendancy(family, root, args) {
   const depth = Math.max(...rows.map(([level]) => level));
   const width = Math.max(left + depth * indent + boxW + 20, left + legendWidth(args.lang));
   const height = top + rows.length * rowH + 50;
-  const svg = new Svg(width, height, 'Descendancy chart');
+  const svg = new Svg(width, height, 'descendancy', args.lang);
   const lastAt = new Map();
   rows.forEach(([level, , strength], i) => {
     const y = top + i * rowH;
@@ -557,7 +589,7 @@ function hourglass(family, focus, args) {
   const height = (upGens + downLevels) * row + 70;
   const yUp = (n) => 20 + (upGens - bitLength(n)) * row;
   const yDown = (level) => 20 + (upGens - 1 + level) * row;
-  const svg = new Svg(width, height, 'Hourglass chart');
+  const svg = new Svg(width, height, 'hourglass', args.lang);
   for (const [n, [, strength]] of up) {
     if (n === 1) continue;
     const c = Math.floor(n / 2);
@@ -599,9 +631,7 @@ function hourglass(family, focus, args) {
 export function withNotes(svg, warnings, lang) {
   const match = /viewBox="0 0 (\d+) (\d+)"/.exec(svg);
   const [width, height] = [parseInt(match[1], 10), parseInt(match[2], 10)];
-  const message = lang === 'ru'
-    ? 'Порядок ветвей нейтральный; parent-of не устанавливает пол или биологическое родство.'
-    : 'Neutral branch order; parent-of does not establish sex or biological parentage.';
+  const message = LEGEND[lang].neutral;
   const lines = [message, ...warnings].flatMap((note) => wrap(note, Math.max(30, Math.floor(width / 7) - 4)));
   const newHeight = height + 20 + 16 * lines.length;
   const resized = svg.slice(0, match.index) + `viewBox="0 0 ${width} ${newHeight}"` + svg.slice(match.index + match[0].length);
@@ -657,7 +687,7 @@ export function build(args) {
   const charts = new Set(args.charts);
   const drawsAncestors = [...ANCESTOR_CHARTS].some((chart) => charts.has(chart));
   if (!family.parents.size) {
-    family.warnings.push('в relationship-register.csv нет ни одной рисуемой связи parent-of: схемы покажут только корень; заполните реестр связей');
+    warn(family, 'empty');
   } else {
     const chosen = [
       ...(drawsAncestors ? [args.root] : []),
@@ -666,7 +696,7 @@ export function build(args) {
     ];
     for (const pid of new Set(chosen)) {
       if (!family.parents.has(pid) && !family.children.has(pid)) {
-        family.warnings.push(`${pid}: нет связей parent-of в relationship-register.csv; на схемах будет один человек`);
+        warn(family, 'isolated', { pid });
       }
     }
   }
@@ -683,35 +713,24 @@ export function build(args) {
   return [new Map([...out].map(([name, svg]) => [name, withNotes(svg, warnings, args.lang)])), warnings];
 }
 
-const lexists = (file) => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
-const isSymlink = (file) => fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
 
 export async function main(argv, { stdout = (text) => process.stdout.write(text), stderr = (text) => process.stderr.write(text) } = {}) {
   const args = parseArgs(argv);
+  const requestedCase = path.resolve(expandUser(args.case_dir));
   let warnings;
   try {
     let charts;
     [charts, warnings] = build(args);
-    const outDir = outsideSkill(args.out ?? path.join(args.case_dir, 'charts'));
+    const requested = args.out ?? path.join(args.case_dir, 'charts');
+    outsideSkill(requested);
+    const outDir = checkedDirectory(requested, { caseRoots: [requestedCase, args.case_dir], create: true });
     const paths = new Map([...charts.keys()].map((name) => [name, path.join(outDir, `${name}.svg`)]));
     for (const file of paths.values()) {
       outsideSkill(file);
-      if (isSymlink(file) || (lexists(file) && !args.overwrite)) {
-        throw new SourceError(`Существующий файл сохранён: ${file}; выберите другую --out или явный --overwrite`);
-      }
+      checkPrivateOutput(file, { overwrite: args.overwrite });
     }
-    fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
     for (const [name, file] of paths) {
-      const content = Buffer.from(charts.get(name), 'utf8');
-      if (args.overwrite) atomicBytes(file, content);
-      else {
-        const fd = fs.openSync(file, 'wx', 0o600);
-        try {
-          fs.writeFileSync(fd, content);
-        } finally {
-          fs.closeSync(fd);
-        }
-      }
+      privateBytes(file, Buffer.from(charts.get(name), 'utf8'), { overwrite: args.overwrite });
       stdout(file + '\n');
     }
   } catch (error) {
@@ -719,7 +738,7 @@ export async function main(argv, { stdout = (text) => process.stdout.write(text)
       stderr(error.message + '\n');
       return 1;
     }
-    if (error instanceof SourceError || error instanceof RangeError || error.code) {
+    if (error instanceof SourceError || error instanceof PyValueError || error instanceof RangeError || error.code) {
       stderr(`Ошибка: ${error.message}\n`);
       return 1;
     }

@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { ArgumentParser, runMain } from './cli.mjs';
 import { scanHtml } from './html_scan.mjs';
+import { tr } from './i18n.mjs';
 import { decodeUtf8, escapeHtml, pyStrip, sortedStrings, universalNewlines, unquote, urlsplit } from './py_compat.mjs';
 import { expandUser, resolvePath, samePath } from './research_common.mjs';
 
@@ -31,7 +32,7 @@ const STATIC_TAGS = new Set(('html head body title meta style a abbr address are
 const ACTIVE_TAGS = new Set(['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet',
   'portal', 'fencedframe', 'form', 'input', 'button', 'select', 'textarea', 'base', 'link']);
 const ACTIVE_ATTRIBUTES = new Set(['srcdoc', 'ping', 'action', 'formaction', 'srcset']);
-const SKIPPED_TEXT = new Set(['style', 'script', 'title']);
+const SKIPPED_TEXT = new Set(['style', 'script']);
 const PRINT_CSP = "default-src 'none'; script-src 'none'; connect-src 'none'; "
   + "frame-src 'none'; object-src 'none'; media-src 'none'; "
   + "img-src file: data:; font-src file: data:; style-src 'unsafe-inline'; "
@@ -42,12 +43,12 @@ function checkLink(value, problems) {
   try {
     target = urlsplit(value.replace(/[\x00-\x20\x7f]/g, ''));
   } catch {
-    problems.push(`некорректная ссылка: ${value}`);
+    problems.push(tr('malformed link: {link}', { link: value }));
     return;
   }
-  if (!['', 'http', 'https', 'mailto', 'file'].includes(target.scheme)) problems.push(`небезопасная схема ссылки: ${value}`);
+  if (!['', 'http', 'https', 'mailto', 'file'].includes(target.scheme)) problems.push(tr('unsafe link scheme: {link}', { link: value }));
   else if ((!target.scheme || target.scheme === 'file') && !['', 'localhost'].includes(target.netloc)) {
-    problems.push(`сетевая файловая ссылка запрещена: ${value}`);
+    problems.push(tr('network file links are not allowed: {link}', { link: value }));
   }
 }
 
@@ -59,15 +60,15 @@ function collectVisible(source) {
   let skip = 0;
   scanHtml(source, {
     start(tag, attrs, raw) {
-      if (ACTIVE_TAGS.has(tag)) problems.push(`активный или внешний HTML запрещён: <${tag}>`);
-      else if (!STATIC_TAGS.has(tag)) problems.push('незаполненный плейсхолдер или неподдерживаемый тег: ' + raw);
+      if (ACTIVE_TAGS.has(tag)) problems.push(tr('active or external HTML is not allowed: <{tag}>', { tag }));
+      else if (!STATIC_TAGS.has(tag)) problems.push(tr('unfilled placeholder or unsupported tag: {tag}', { tag: raw }));
       const attributes = new Map(attrs);
       if (tag === 'meta' && pyStrip(attributes.get('http-equiv') ?? '').toLowerCase() === 'refresh') {
-        problems.push('автоматический переход meta refresh запрещён');
+        problems.push(tr('automatic meta refresh redirect is not allowed'));
       }
       for (const [key, value] of attrs) {
-        if (key.startsWith('on') || ACTIVE_ATTRIBUTES.has(key)) problems.push(`активный или неподдерживаемый атрибут запрещён: ${key}`);
-        if (value && PLACEHOLDER.test(value)) problems.push(`незаполненный плейсхолдер в атрибуте ${key}: ${value}`);
+        if (key.startsWith('on') || ACTIVE_ATTRIBUTES.has(key)) problems.push(tr('active or unsupported attribute is not allowed: {name}', { name: key }));
+        if (value && PLACEHOLDER.test(value)) problems.push(tr('unfilled placeholder in attribute {name}: {value}', { name: key, value }));
         if (key === 'href' && (tag === 'a' || tag === 'area') && value) checkLink(value, problems);
       }
       if (SKIPPED_TEXT.has(tag)) skip += 1;
@@ -93,23 +94,23 @@ export function inspectHtml(source, htmlPath) {
   const text = chunks.join('').replace(/[\s\x1c-\x1f\x85]+/g, ' ');
   const problems = [...found];
   const placeholders = sortedStrings(new Set(text.match(PLACEHOLDERS) ?? []));
-  if (placeholders.length) problems.push('незаполненный плейсхолдер <…>: ' + placeholders.slice(0, 10).join(', '));
+  if (placeholders.length) problems.push(tr('unfilled placeholder <…>: {placeholders}', { placeholders: placeholders.slice(0, 10).join(', ') }));
   const missing = [];
   for (const src of images) {
     if (!src || src.includes('<')) {
-      missing.push(src || '<пустой src>');
+      missing.push(src || tr('<empty src>'));
       continue;
     }
     let target;
     try {
       target = urlsplit(src);
     } catch {
-      problems.push(`некорректный путь изображения: ${src}`);
+      problems.push(tr('malformed image path: {src}', { src }));
       continue;
     }
     if (target.scheme === 'data' && src.toLowerCase().startsWith('data:image/')) continue;
     if (!['', 'file'].includes(target.scheme) || !['', 'localhost'].includes(target.netloc)) {
-      problems.push(`изображение должно быть локальным или data:image: ${src}`);
+      problems.push(tr('image must be a local file or data:image: {src}', { src }));
       continue;
     }
     const file = path.resolve(path.dirname(htmlPath), imagePath(target));
@@ -154,13 +155,13 @@ function printPdf(chrome, rawHtml, rawOut) {
   const htmlPath = resolvePath(rawHtml);
   const outPath = resolvePath(rawOut);
   if (samePath(htmlPath, outPath)) {
-    process.stderr.write('Ошибка: исходный HTML и выходной PDF должны быть разными файлами.\n');
+    process.stderr.write(tr('Error: the source HTML and the output PDF must be different files.') + '\n');
     return 2;
   }
   const source = readHtml(htmlPath);
   const [problems, missing] = inspectHtml(source, htmlPath);
   if (problems.length || missing.length) {
-    process.stderr.write('Ошибка: HTML не прошёл проверку перед печатью: ' + [...problems, ...missing].join('; ') + '\n');
+    process.stderr.write(tr('Error: the HTML failed the pre-print check: {problems}', { problems: [...problems, ...missing].join('; ') }) + '\n');
     return 1;
   }
   // Первая политика действует до разбора отчёта. Доверенная локальная база сохраняет
@@ -203,8 +204,7 @@ function printPdf(chrome, rawHtml, rawOut) {
 async function renderPng(pdfPath, pngDir) {
   const mupdf = await import('mupdf').catch(() => null);
   if (!mupdf) {
-    process.stdout.write('mupdf не установлен: страницы не отрисованы. Просмотрите PDF другим способом '
-      + '(встроенный просмотр PDF агента, pdftoppm, системный просмотрщик).\n');
+    process.stdout.write(tr("mupdf is not installed, so pages were not rendered. Review the PDF another way (the agent's built-in PDF viewer, pdftoppm, the system viewer).") + '\n');
     return;
   }
   fs.mkdirSync(pngDir, { recursive: true });
@@ -214,39 +214,39 @@ async function renderPng(pdfPath, pngDir) {
     const pixmap = document.loadPage(index).toPixmap(mupdf.Matrix.scale(1.3, 1.3), mupdf.ColorSpace.DeviceRGB, false, true);
     fs.writeFileSync(path.join(pngDir, `page${index + 1}.png`), pixmap.asPNG());
   }
-  process.stdout.write(`Страницы отрисованы: ${pngDir} (${pages} шт.)\n`);
+  process.stdout.write(tr('Pages rendered: {folder} ({count})', { folder: pngDir, count: pages }) + '\n');
 }
 
 export async function main(argv) {
-  const parser = new ArgumentParser({ description: 'Собирает читаемую PDF-версию отчёта из HTML (SKILL.md, шаг 12).' });
-  parser.addArgument({ flag: '--html', required: true, help: 'HTML-файл отчёта (обычно <дело>/report.html)' });
-  parser.addArgument({ flag: '--out', help: 'Путь к PDF; по умолчанию рядом с HTML' });
-  parser.addArgument({ flag: '--check-only', action: 'store_true', help: 'Только проверить текст и изображения, PDF не собирать' });
+  const parser = new ArgumentParser({ description: tr('Build a readable PDF version of the report from HTML (SKILL.md, step 12).') });
+  parser.addArgument({ flag: '--html', required: true, help: tr('report HTML file (usually <case>/report.html)') });
+  parser.addArgument({ flag: '--out', help: tr('PDF path; next to the HTML file by default') });
+  parser.addArgument({ flag: '--check-only', action: 'store_true', help: tr('only check text and images, do not build the PDF') });
   // Принимается для старых вызовов; оформление больше не блокирует печать.
   parser.addArgument({ flag: '--allow-service-ids', action: 'store_true', hidden: true });
-  parser.addArgument({ flag: '--chrome', help: 'Путь к Chrome/Chromium/Edge; иначе переменная CHROME_PATH или автопоиск' });
-  parser.addArgument({ flag: '--png-dir', help: 'Отрисовать страницы PDF в PNG для визуальной проверки (нужен установленный mupdf)' });
+  parser.addArgument({ flag: '--chrome', help: tr('path to Chrome, Chromium or Edge; otherwise CHROME_PATH or auto-detection') });
+  parser.addArgument({ flag: '--png-dir', help: tr('render PDF pages to PNG for visual review (requires mupdf)') });
   const args = parser.parse(argv);
   const htmlPath = resolvePath(args.html);
   if (!fs.statSync(htmlPath, { throwIfNoEntry: false })?.isFile()) {
-    process.stderr.write(`Ошибка: нет файла ${htmlPath}\n`);
+    process.stderr.write(tr('Error: file not found: {path}', { path: htmlPath }) + '\n');
     return 2;
   }
 
   const [problems, missing] = inspectHtml(readHtml(htmlPath), htmlPath);
-  if (missing.length) process.stderr.write('Ошибка: не найдены изображения: ' + missing.join(', ') + '\n');
+  if (missing.length) process.stderr.write(tr('Error: images not found: {images}', { images: missing.join(', ') }) + '\n');
   if (problems.length) {
-    process.stderr.write('HTML не прошёл проверку:\n' + problems.map((problem) => `- ${problem}\n`).join(''));
+    process.stderr.write(tr('The HTML failed the check:') + '\n' + problems.map((problem) => `- ${problem}\n`).join(''));
   }
   if (missing.length || problems.length) return 1;
   if (args.check_only) {
-    process.stdout.write('Проверка пройдена.\n');
+    process.stdout.write(tr('Check passed.') + '\n');
     return 0;
   }
 
   const chrome = findChrome(args.chrome);
   if (!chrome) {
-    process.stderr.write('Ошибка: не найден Chrome, Chromium или Edge. Укажите путь через --chrome или CHROME_PATH.\n');
+    process.stderr.write(tr('Error: Chrome, Chromium or Edge not found. Set the path with --chrome or CHROME_PATH.') + '\n');
     return 2;
   }
 
@@ -254,14 +254,14 @@ export async function main(argv) {
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   const code = printPdf(chrome, htmlPath, outPath);
   if (code) {
-    process.stderr.write('Ошибка: браузер не смог напечатать PDF.\n');
+    process.stderr.write(tr('Error: the browser could not print the PDF.') + '\n');
     return code;
   }
 
   const size = Math.floor(fs.statSync(outPath).size / 1024);
-  process.stdout.write(`PDF собран: ${outPath} (страниц: ${countPages(outPath)}, ${size} КБ)\n`);
+  process.stdout.write(tr('PDF built: {path} (pages: {pages}, {size} KB)', { path: outPath, pages: countPages(outPath), size }) + '\n');
   if (args.png_dir) await renderPng(outPath, resolvePath(expandUser(args.png_dir)));
-  process.stdout.write('Просмотрите каждую страницу перед отправкой пользователю (SKILL.md, шаг 12, п. 8).\n');
+  process.stdout.write(tr('Review every page before sending the PDF to the user (SKILL.md, step 12).') + '\n');
   return 0;
 }
 

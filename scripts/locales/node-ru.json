@@ -1,0 +1,4 @@
+{
+  "render PDF pages to PNG for visual review (requires mupdf)": "отрисовать страницы PDF в PNG для визуальной проверки (нужен установленный mupdf)",
+  "mupdf is not installed, so pages were not rendered. Review the PDF another way (the agent's built-in PDF viewer, pdftoppm, the system viewer).": "mupdf не установлен: страницы не отрисованы. Просмотрите PDF другим способом (встроенный просмотр PDF агента, pdftoppm, системный просмотрщик)."
+}

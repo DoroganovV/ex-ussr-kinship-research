@@ -459,3 +459,137 @@ describe('RegisterTest', () => {
     assert.equal(proc.status, 2, proc.stderr);
   });
 });
+
+// --- Схема GEDCOM 7, таблица --id-map и противоречивые статусы (upstream 1.80) ---
+
+describe('Upstream180Version7', () => {
+  test('test_submitter_pointer_to_record_declared_in_schema', (t) => {
+    const { check } = gedcomCase(t);
+    const body = '0 @U1@ _USER\n1 NAME Submitter\n0 @I1@ INDI\n1 SUBM @U1@\n';
+    const schema = HEAD_7 + '1 SCHMA\n2 TAG _USER https://gedcom.io/terms/v7/record-SUBM\n';
+    // Подструктура может использовать тот же тег расширения, что и запись.
+    assertClean(check(gedcom(body, schema + '2 TAG _USER https://gedcom.io/terms/v7/SUBM\n')));
+    for (const head of [HEAD_7, schema.replace('record-SUBM', 'SUBM'), schema.replace('record-SUBM', 'record-SOUR'),
+      schema + '2 TAG _USER https://gedcom.io/terms/v7/record-SOUR\n']) {
+      some(check(gedcom(body, head)).errors, (e) => e.includes('указывает на _USER, ожидается SUBM'), head);
+    }
+  });
+});
+
+describe('Upstream180Register', () => {
+  function registerCase(t) {
+    const dir = tempDir(t);
+    const kase = initCase(dir);
+    const add = (name, values) => {
+      const file = path.join(kase, name);
+      const header = fs.readFileSync(file, 'utf8').split(/\r?\n/)[0].replace(/^\ufeff/, '').split(',');
+      fs.appendFileSync(file, header.map((column) => values[column] ?? '').join(',') + '\n', 'utf8');
+    };
+    const relation = (id, a, kind, b, status) => add('relationship-register.csv', {
+      relationship_id: id, person_a_id: a, relationship_type: kind, person_b_id: b, status,
+    });
+    for (const id of ['P-0001', 'P-0002', 'P-0003']) add('person-register.csv', { person_id: id, living_status: 'deceased' });
+    const tree = path.join(dir, 'tree.ged');
+    const checkCase = (text) => {
+      fs.writeFileSync(tree, text, 'utf8');
+      return checkFile(tree, kase);
+    };
+    const mappedCheck = (text, csvText) => {
+      const mapping = path.join(dir, 'identities.csv');
+      fs.writeFileSync(tree, text, 'utf8');
+      fs.writeFileSync(mapping, csvText, 'utf8');
+      const [beforeTree, beforeMap] = [fs.readFileSync(tree), fs.readFileSync(mapping)];
+      const result = checkFile(tree, kase, mapping);
+      assert.deepEqual(fs.readFileSync(tree), beforeTree);
+      assert.deepEqual(fs.readFileSync(mapping), beforeMap);
+      return result;
+    };
+    return { dir, kase, add, relation, tree, checkCase, mappedCheck };
+  }
+  const withoutRefn = (body = FAMILY) => ['P-0001', 'P-0002', 'P-0003'].reduce((text, person) => text.replace(`1 REFN ${person}\n`, ''), body);
+  const FULL_MAP = 'xref,person_id\n@I1@,P-0001\n@I2@,P-0002\n@I3@,P-0003\n';
+
+  test('test_explicit_map_reconciles_export_without_refn', (t) => {
+    const c = registerCase(t);
+    c.relation('R-0001', 'P-0001', 'spouse-of', 'P-0002', 'single-source');
+    c.add('relationship-register.csv', { relationship_id: 'R-0002', person_a_id: 'P-0001', relationship_type: 'parent-of',
+      person_b_id: 'P-0003', status: 'hypothesis', supporting_artifact_ids: 'A-0001', contradicting_artifact_ids: 'A-0002' });
+    c.relation('R-0003', 'P-0002', 'parent-of', 'P-0003', 'single-source');
+    const result = c.mappedCheck(gedcom(withoutRefn()), FULL_MAP);
+    some(result.errors, (e) => e.includes('P-0001 parent-of P-0003') && e.includes('hypothesis'));
+    some(result.errors, (e) => e.includes('R-0002'));
+    some(result.errors, (e) => e.includes('A-0001') && e.includes('A-0002'));
+    assert.ok(!result.errors.some((e) => e.includes('P-0002 parent-of P-0003')), JSON.stringify(result));
+  });
+
+  test('test_invalid_map_stops_register_reconciliation', (t) => {
+    const c = registerCase(t);
+    for (const mapping of ['xref,person_id\n@I1@,P-0001\n@I1@,P-0002\n', 'xref,person_id\n@I1@,P-0001\n@I2@,P-0001\n',
+      'xref,person_id\n@I9@,P-0001\n', 'xref,person_id\n@I1@,P-9999\n', 'xref,xref,person_id\n@I1@,@I2@,P-0001\n']) {
+      const result = c.mappedCheck(gedcom(), mapping);
+      assert.ok(result.errors.length, mapping);
+      some(result.warnings, (w) => w.includes('сверка с реестрами пропущена'), mapping);
+      assert.ok(!result.errors.some((e) => e.includes('parent-of')), mapping);
+    }
+  });
+
+  test('test_map_conflicting_with_refn_is_not_silently_preferred', (t) => {
+    const result = registerCase(t).mappedCheck(gedcom(), 'xref,person_id\n@I1@,P-0002\n');
+    some(result.errors, (e) => e.includes('противоречит таблице'));
+    some(result.warnings, (w) => w.includes('сверка с реестрами пропущена'));
+  });
+
+  test('test_partial_map_does_not_match_unmapped_names', (t) => {
+    const body = FAMILY.replace('1 REFN P-0002\n', '').replace('1 REFN P-0003\n', '');
+    const result = registerCase(t).mappedCheck(gedcom(body), 'xref,person_id\n@I1@,P-0001\n');
+    some(result.warnings, (w) => w.includes('@I2@') && w.includes('@I3@'));
+    assert.ok(!result.errors.some((e) => e.includes('parent-of')));
+  });
+
+  test('test_map_without_case_dir_is_rejected', (t) => {
+    const dir = tempDir(t);
+    const file = path.join(dir, 'tree.ged');
+    fs.writeFileSync(file, gedcom(), 'utf8');
+    assert.ok(checkFile(file, null, path.join(dir, 'map.csv')).errors.includes('--id-map требует --case-dir'));
+  });
+
+  test('test_cli_map_reports_hypothesis_without_changing_tree', (t) => {
+    const c = registerCase(t);
+    c.relation('R-0001', 'P-0001', 'spouse-of', 'P-0002', 'single-source');
+    c.relation('R-0002', 'P-0001', 'parent-of', 'P-0003', 'hypothesis');
+    c.relation('R-0003', 'P-0002', 'parent-of', 'P-0003', 'single-source');
+    const mapping = path.join(c.dir, 'map.csv');
+    fs.writeFileSync(c.tree, gedcom(withoutRefn()), 'utf8');
+    fs.writeFileSync(mapping, FULL_MAP, 'utf8');
+    const before = fs.readFileSync(c.tree);
+    const run = runScript('check_gedcom.mjs', [c.tree, '--case-dir', c.kase, '--id-map', mapping, '--json']);
+    assert.equal(run.status, 1, run.stderr);
+    some(JSON.parse(run.stdout).errors, (e) => e.includes('R-0002') && e.includes('hypothesis'));
+    assert.deepEqual(fs.readFileSync(c.tree), before);
+  });
+
+  test('test_conflicting_spouse_statuses_are_visible', (t) => {
+    const c = registerCase(t);
+    c.relation('R-0001', 'P-0001', 'spouse-of', 'P-0002', 'single-source');
+    c.relation('R-0004', 'P-0001', 'spouse-of', 'P-0002', 'contradicted');
+    c.relation('R-0002', 'P-0001', 'parent-of', 'P-0003', 'single-source');
+    c.relation('R-0003', 'P-0002', 'parent-of', 'P-0003', 'single-source');
+    some(c.checkCase(gedcom()).warnings, (w) => w.includes('R-0001') && w.includes('R-0004') && w.includes('contradicted'));
+  });
+
+  test('test_conflicting_parent_statuses_warn_with_register_ids', (t) => {
+    const c = registerCase(t);
+    c.relation('R-0001', 'P-0001', 'spouse-of', 'P-0002', 'single-source');
+    c.relation('R-0002', 'P-0002', 'parent-of', 'P-0003', 'single-source');
+    c.relation('R-0003', 'P-0001', 'parent-of', 'P-0003', 'contradicted');
+    c.relation('R-0004', 'P-0003', 'parent-of', 'P-0002', 'contradicted');
+    let result = c.checkCase(gedcom());
+    some(result.errors, (e) => e.includes('P-0001 parent-of P-0003') && e.includes('contradicted'));
+    assert.deepEqual(result.warnings, []);
+    c.relation('R-0005', 'P-0001', 'parent-of', 'P-0003', 'corroborated');
+    result = c.checkCase(gedcom());
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.warnings.length, 1, JSON.stringify(result));
+    for (const text of ['P-0001 parent-of P-0003', 'R-0003 (contradicted)', 'R-0005 (corroborated)']) assert.ok(result.warnings[0].includes(text));
+  });
+});

@@ -9,7 +9,14 @@ import {
   casefold, compareStrings, decodeUtf8, dictReader, dumps, pyRepr, pySplit, pyStrip, sortedStrings, splitLines,
   unescapeHtml, universalNewlines,
 } from './py_compat.mjs';
-import { resolvePath } from './research_common.mjs';
+import { sha256File } from './hash_artifact.mjs';
+import { isUrlLocator } from './register_search.mjs';
+import {
+  boundedReportText, checkedDirectory, expandUser, isInside, pyExceptionName, resolvePath,
+} from './research_common.mjs';
+
+const CSV_FIELD_LIMIT = 131072;
+export const MAX_REPORT_BYTES = 16 * 1024 * 1024;
 
 const REQUIRED_FILES = {
   'artifact-register.csv': ['artifact_id', 'independence_group', 'directness', 'originality', 'related_claim_ids', 'status'],
@@ -20,8 +27,8 @@ const REQUIRED_FILES = {
 };
 
 const CORROBORATED = new Set(['corroborated', 'strongly-corroborated']);
-const VALID_CONFIDENCE = new Set(['', 'low', 'moderate', 'high']);
-const VALID_CLAIM_STATUSES = new Set(['', 'hypothesis', 'single-source', 'corroborated', 'strongly-corroborated', 'contradicted', 'unresolved']);
+export const VALID_CONFIDENCE = new Set(['', 'low', 'moderate', 'high']);
+export const VALID_CLAIM_STATUSES = new Set(['', 'hypothesis', 'single-source', 'corroborated', 'strongly-corroborated', 'contradicted', 'unresolved']);
 const DIRECT_ORIGINALITY = new Set(['original', 'image-of-original', 'official-extract']);
 const UNKNOWN_PROVENANCE = new Set(['', 'unknown', 'неизвестно', 'не установлено']);
 
@@ -33,21 +40,36 @@ export function splitIds(value) {
   return value.replaceAll(',', ';').split(';').map((part) => pyStrip(part)).filter(Boolean);
 }
 
-export function readCsv(file, required) {
-  const name = path.basename(file);
+export function readCsv(file, required, label = null) {
+  const name = label ?? path.basename(file);
   const errors = [];
   let reader;
+  let bytes;
   try {
-    reader = dictReader(decodeUtf8(fs.readFileSync(file), { sig: true }));
+    bytes = fs.readFileSync(file);
   } catch (error) {
-    if (!error.code || error.code === 'ERR_ENCODING_INVALID_ENCODED_DATA') throw error;
     return [[], [`${name}: ошибка чтения: ${error.message}`]];
   }
+  let text;
+  try {
+    text = decodeUtf8(bytes, { sig: true });
+  } catch {
+    // Без угадывания кодировки: перекодировка cp1251 без ведома исследователя исказила бы записи.
+    return [[], [`${name}: не удалось прочитать как UTF-8 ('utf-8' codec can't decode bytes); сохраните файл в кодировке UTF-8`]];
+  }
+  // Байт NUL означает повреждённый файл или UTF-16.
+  if (text.includes('\0')) return [[], [`${name}: ошибка разбора CSV: строка содержит NUL-байт (файл повреждён или сохранён в UTF-16?)`]];
+  reader = dictReader(text);
   if (reader.fieldnames === null) return [[], [`${name}: отсутствует строка заголовка`]];
+  if (new Set(reader.fieldnames).size !== reader.fieldnames.length) return [[], [`${name}: повторяющиеся названия колонок`]];
   const missing = sortedStrings(required.filter((column) => !reader.fieldnames.includes(column)));
   if (missing.length) errors.push(`${name}: отсутствуют колонки: ${missing.join(', ')}`);
   const rows = [];
   for (const { row, extra, lineNum } of reader.rows) {
+    // Модуль csv в Python отвергает поле длиннее field_size_limit() (131072 символа) и прекращает чтение.
+    if ([...Object.values(row), ...(extra ?? [])].some((value) => value !== null && value.length > CSV_FIELD_LIMIT)) {
+      return [[], [...errors, `${name}: ошибка разбора CSV: field larger than field limit (${CSV_FIELD_LIMIT})`]];
+    }
     if (extra) errors.push(`${name}: строка ${lineNum} содержит больше полей, чем заголовок (незакавыченная запятая?)`);
     const values = Object.values(row);
     if (values.some((value) => value === null)) {
@@ -83,7 +105,7 @@ export function artifactGroups(artifactIds, artifactById) {
   return groups;
 }
 
-function unbackedDeclaredGroups(declared, valid, artifactIds, malformedArtifactGroups) {
+export function unbackedDeclaredGroups(declared, valid, artifactIds, malformedArtifactGroups) {
   const alreadyReported = new Set(artifactIds.flatMap((id) => [...(malformedArtifactGroups.get(id) ?? [])]));
   return sortedStrings(new Set(splitIds(declared)))
     .filter((group) => !valid.has(casefold(group)) && !alreadyReported.has(casefold(group)));
@@ -105,7 +127,54 @@ export function hasDirectRecord(artifactIds, artifactById) {
 // Префикс ID без номера: 'A-0001' -> 'A-'.
 const idPrefix = (value) => value.replace(/[0-9]+$/, '');
 
-const REPORT_MARKERS = ['[неразборчиво]', '[предположительно'];
+// Ключи сводки прежние — ради старых дел и потребителей.
+const REPORT_MARKERS = {
+  неразборчиво: ['[неразборчиво]', '[illegible]'],
+  предположительно: ['[предположительно', '[tentative:'],
+};
+// Шифры вида «ГАРФ ф. R-7021» и адреса вида «…/cga/R-9713/4/65» совпадают с форматом ID,
+// но ссылками на реестры не являются.
+const URL_START = /(?:https?:\/\/|www\.)/giu;
+const URL_RE = /(?:https?:\/\/|www\.)[^\s<>`"']+/giu;
+const FOND_BEFORE = /(?<![\p{L}\p{N}_])(?:ф|f|фонд|fond|fonds)\.?\s*(?:№\s*)?$/iu;
+const PATH_BEFORE = /[\p{L}\p{N}_.-]\/$/u; // сегмент пути без схемы: «spbarchives.ru/cga/R-9713»
+const ID_BEFORE = /(?<![\p{L}\p{N}_-])[A-Za-z][\p{L}\p{N}_-]*-\p{Nd}+\/$/u; // включая местные префиксы ID
+
+// Сохраняет сбалансированные скобки адреса, но оставляет видимыми ID после разделителей Markdown.
+function maskUrl(value) {
+  const parts = [];
+  let cursor = 0;
+  for (;;) {
+    URL_START.lastIndex = cursor;
+    const url = URL_START.exec(value);
+    if (!url) break;
+    parts.push(value.slice(cursor, url.index));
+    const stack = [];
+    let end = value.length;
+    for (let i = url.index; i < value.length; i += 1) {
+      const char = value[i];
+      if (char === '(' || char === '[') stack.push(char);
+      else if (char === ')' || char === ']') {
+        if (!stack.length || stack.at(-1) !== (char === ')' ? '(' : '[')) {
+          end = i;
+          break;
+        }
+        stack.pop();
+      }
+    }
+    parts.push(' ');
+    cursor = end;
+  }
+  parts.push(value.slice(cursor));
+  return parts.join('');
+}
+
+// Совпадение формата ID в позиции start — ссылка на реестр, а не шифр фонда или часть пути.
+function isRegistryId(text, start) {
+  const before = text.slice(Math.max(0, start - 20), start);
+  if (FOND_BEFORE.test(before.replaceAll('`', '').replaceAll('*', ''))) return false;
+  return !PATH_BEFORE.test(before) || ID_BEFORE.test(before);
+}
 const HEADING = /^#{2,6}[\s\x1c-\x1f\x85]/;
 const WORD = '\\p{L}\\p{N}_';
 const FIELD_STATUS = new RegExp(`^\\*\\*[^*]+:\\*\\*[\\s\\x1c-\\x1f\\x85]*\`?([${WORD}-]+)\`?`, 'u');
@@ -235,7 +304,7 @@ export function auditInlineStatuses(text, statuses, confidences, name) {
 }
 
 // Распознаёт типичные ячейки, не претендуя на понимание любой вёрстки таблиц.
-export function auditHtmlTables(rows, statuses, confidences) {
+export function auditHtmlTables(rows, statuses, confidences, name = 'report.html') {
   const warnings = [];
   for (const [number, cells] of rows) {
     if (!cells.length || !statuses.has(cells[0])) continue;
@@ -245,7 +314,7 @@ export function auditHtmlTables(rows, statuses, confidences) {
       if (!match) continue;
       const difference = statusDifference(itemId, match[1], match[2], statuses, confidences);
       if (difference) {
-        warnings.push(`report.html:${number}: ${itemId} — возможное расхождение в таблице: ${difference}; проверьте контекст и актуальность`);
+        warnings.push(`${name}:${number}: ${itemId} — возможное расхождение в таблице: ${difference}; проверьте контекст и актуальность`);
       }
       break;
     }
@@ -258,10 +327,11 @@ export function auditHtmlTables(rows, statuses, confidences) {
 // сообщений; checkMarkdown отключён для видимого HTML-текста, его таблицы проверяются отдельно.
 export function auditReport(text, knownIds, statuses, name = 'final-report.md', { checkMarkdown = true } = {}) {
   const errors = [];
+  const idText = text.replace(URL_RE, maskUrl);
   for (const prefix of sortedStrings(knownIds.keys())) {
     const ids = knownIds.get(prefix);
     const pattern = new RegExp(`(?<![${WORD}-])${escapeRegExp(prefix)}\\p{Nd}+(?![${WORD}])`, 'gu');
-    const cited = new Set(text.match(pattern) ?? []);
+    const cited = new Set([...idText.matchAll(pattern)].filter((match) => isRegistryId(idText, match.index)).map((match) => match[0]));
     for (const id of sortedStrings([...cited].filter((value) => !ids.has(value)))) {
       errors.push(`${name}: ссылка на ${id}, которого нет в реестрах`);
     }
@@ -297,7 +367,8 @@ export function auditReport(text, knownIds, statuses, name = 'final-report.md', 
       }
     }
   });
-  const markers = Object.fromEntries(REPORT_MARKERS.map((marker) => [pyStrip(marker, '[]'), text.split(marker).length - 1]));
+  const markers = Object.fromEntries(Object.entries(REPORT_MARKERS)
+    .map(([label, forms]) => [label, forms.reduce((total, form) => total + text.split(form).length - 1, 0)]));
   return [errors, markers];
 }
 
@@ -380,7 +451,159 @@ function auditRelationship(row, context) {
   }
 }
 
-function printText(result, caseDir, markers) {
+const partition = (text, separator) => {
+  const index = text.indexOf(separator);
+  return index < 0 ? [text, '', ''] : [text.slice(0, index), separator, text.slice(index + separator.length)];
+};
+
+// Байты, описанные sha256, включая снимки прежних версий register_search.
+export function checksumTarget(row) {
+  let local = field(row, 'local_path');
+  if (!local) {
+    const locator = field(row, 'source_url_or_path');
+    const [first, separator, second] = partition(locator, ' ; ');
+    // Некоторые реестры хранят оба локатора как «URL ; путь» в одной колонке.
+    local = separator && isUrlLocator(first) ? second : locator;
+  }
+  if (isUrlLocator(local)) local = '';
+  const [source, hasSnapshot, metadata] = partition(field(row, 'access_notes'), '; snapshot=');
+  if (source.startsWith('source_key=') && hasSnapshot) {
+    const [snapshot, marker, target] = partition(metadata, '; sha256_of=');
+    if (!marker) {
+      if (metadata.includes('; local_copy_hash=unavailable')) return local;
+      // Прежний register_search всегда хешировал созданный снимок.
+      return partition(snapshot, '; ')[0];
+    }
+    if (local && (target === local || target.startsWith(local + '; '))) return local;
+    if (partition(target, '; ')[0] === 'snapshot') return partition(snapshot, '; ')[0];
+    // Явно названный объект хеша не подменяется другой копией.
+    return target;
+  }
+  return local;
+}
+
+// Локальные записи колонки локатора, перечисляющей несколько файлов через «;».
+// Подходит только простая колонка локатора: явный local_path или происхождение снимка
+// называют объект хеша, и расширять его на другие файлы нельзя.
+export function listedLocalFiles(row) {
+  const notes = field(row, 'access_notes');
+  if (pyStrip(field(row, 'local_path')) || notes.includes('; snapshot=') || notes.includes('sha256_of=')) return [];
+  const locator = field(row, 'source_url_or_path');
+  if (!locator.includes(';')) return [];
+  const local = [];
+  // URI может содержать точку с запятой. Пробел после разделителя делает следующий
+  // локатор однозначным; хвост URI без пробела остаётся его частью.
+  for (const group of locator.split(/;\s+/u)) {
+    for (const raw of group.split(';')) {
+      const value = pyStrip(raw);
+      if (isUrlLocator(value)) break;
+      if (value) local.push(value);
+    }
+  }
+  return [...new Set(local)];
+}
+
+function localSha256(caseDir, target) {
+  try {
+    if (target.includes('\0')) return null;
+    const expanded = expandUser(target);
+    const file = path.isAbsolute(expanded) ? expanded : path.join(caseDir, expanded);
+    return fs.statSync(file, { throwIfNoEntry: false })?.isFile() ? sha256File(file) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function verifyLocalFiles(caseDir, artifacts, errors, warnings) {
+  const counts = { matched: 0, mismatched: 0, unavailable: 0, unattributed: 0, skipped: 0 };
+  for (const row of artifacts) {
+    const expected = field(row, 'sha256');
+    let target = checksumTarget(row);
+    let listed = listedLocalFiles(row);
+    if (!expected || (!listed.length && (!target || isUrlLocator(target)))) {
+      counts.skipped += 1;
+      continue;
+    }
+    let label = `${field(row, 'artifact_id') || '<без ID>'} (${target})`;
+    if (!/^[a-fA-F0-9]{64}$/.test(expected)) {
+      warnings.push(`${label}: некорректный SHA-256 в реестре`);
+      counts.skipped += 1;
+      continue;
+    }
+    let actual = target && !isUrlLocator(target) ? localSha256(caseDir, target) : null;
+    // Существующее буквальное имя файла, в том числе с точкой с запятой, важнее.
+    if (actual !== null) listed = [];
+    if (listed.length === 1) {
+      // «путь; ссылка» в одной колонке: единственная локальная запись — объект хеша.
+      [target] = listed;
+      listed = [];
+      label = `${field(row, 'artifact_id') || '<без ID>'} (${target})`;
+      actual = localSha256(caseDir, target);
+    }
+    if (listed.length) {
+      // Одна колонка может перечислять файл, его фрагменты и ссылку: подходит файл с совпавшей суммой.
+      const digests = new Map(listed.map((name) => [name, localSha256(caseDir, name)]));
+      const found = listed.filter((name) => digests.get(name) !== null);
+      if (found.some((name) => digests.get(name) === expected.toLowerCase())) counts.matched += 1;
+      else if (found.length) {
+        warnings.push(`${field(row, 'artifact_id') || '<без ID>'}: ни один из перечисленных локальных файлов `
+          + `(${found.length} из ${listed.length} найдено) не совпал с SHA-256 реестра; `
+          + 'укажите, к какому файлу относится сумма');
+        counts.unattributed += 1;
+      } else {
+        warnings.push(`${label}: файл недоступен для проверки SHA-256`);
+        counts.unavailable += 1;
+      }
+      continue;
+    }
+    if (actual === null) {
+      warnings.push(`${label}: файл недоступен для проверки SHA-256`);
+      counts.unavailable += 1;
+      continue;
+    }
+    if (actual !== expected.toLowerCase()) {
+      errors.push(`${label}: SHA-256 файла отличается от записанного в реестре`);
+      counts.mismatched += 1;
+    } else counts.matched += 1;
+  }
+  return counts;
+}
+
+const DEFAULT_REPORTS = ['final-report.md', 'report.html'];
+const DEFAULT_SEARCH_LOGS = ['search-log.csv'];
+const REPORT_KINDS = { '.md': 'markdown', '.markdown': 'markdown', '.html': 'html', '.htm': 'html' };
+
+class OutsideCase extends Error {}
+
+// Путь внутри дела относительно него; пути, выходящие из дела, отвергаются.
+export function caseRelative(caseDir, value) {
+  let file = expandUser(value);
+  if (path.isAbsolute(file)) {
+    let relative = null;
+    let realpath = file;
+    try {
+      realpath = fs.realpathSync.native(file);
+    } catch {
+      realpath = resolvePath(file);
+    }
+    for (const candidate of [path.resolve(file), realpath]) {
+      if (isInside(candidate, caseDir)) {
+        relative = path.relative(caseDir, candidate);
+        break;
+      }
+    }
+    if (relative === null) throw new OutsideCase(`${value}: путь вне папки дела`);
+    file = relative;
+  }
+  const normal = path.normalize(file);
+  const parts = normal.split(path.sep).filter((part) => part !== '');
+  if (!parts.length || parts[0] === '.' || parts[0] === '..' || path.isAbsolute(normal)) throw new OutsideCase(`${value}: путь вне папки дела`);
+  return parts.join(path.sep);
+}
+
+const posix = (relative) => relative.split(path.sep).join('/');
+
+function printText(result, caseDir, markers, verifyLocal) {
   const { counts, summary, errors, warnings } = result;
   const lines = [`Проверено дело: ${caseDir}`,
     `Записей: лица=${counts.persons}, артефакты=${counts.artifacts}, утверждения=${counts.claims}, связи=${counts.relationships}, поиски=${counts.searches}`,
@@ -391,6 +614,11 @@ function printText(result, caseDir, markers) {
     const line = Object.keys(values).sort(compareStrings).map((status) => `${status}=${values[status]}`).join(', ');
     const pending = openStatuses.reduce((total, status) => total + (values[status] ?? 0), 0);
     lines.push(`- ${label}: ${line || 'нет'}; без кроссподтверждения: ${pending}`);
+  }
+  if (verifyLocal) {
+    const local = summary.local_files;
+    lines.push(`- локальные файлы: совпало=${local.matched}, расхождений=${local.mismatched}, `
+      + `недоступно=${local.unavailable}, без привязки=${local.unattributed}, пропущено=${local.skipped}`);
   }
   if (Object.keys(markers).length) {
     lines.push('- в отчёте: ' + Object.entries(markers).map(([name, total]) => `[${name}]=${total}`).join(', '));
@@ -408,6 +636,17 @@ export async function main(argv) {
   const parser = new ArgumentParser({ description: 'Проверяет целостность реестров и минимальные условия кроссподтверждения.' });
   parser.addArgument({ flag: '--case-dir', required: true, help: 'Директория дела' });
   parser.addArgument({ flag: '--json', action: 'store_true', help: 'Вывести JSON' });
+  parser.addArgument({ flag: '--verify-local-files', action: 'store_true', help: 'Сверить сохранённые локальные файлы с SHA-256 реестра' });
+  parser.addArgument({
+    flag: '--report', action: 'append',
+    help: 'Отчёт (.md или .html): путь от папки дела или абсолютный, в том числе вне дела; можно повторять. '
+      + 'По умолчанию final-report.md и report.html, если они есть; указанный явно, но отсутствующий файл — ошибка',
+  });
+  parser.addArgument({
+    flag: '--search-log', action: 'append',
+    help: 'Часть журнала поиска относительно папки дела; можно повторять. По умолчанию search-log.csv, если он есть; '
+      + 'ID поисков должны быть уникальны во всех выбранных частях',
+  });
   parser.addArgument({ flag: '--strict', action: 'store_true', help: 'Возвращать ненулевой код также при предупреждениях' });
   const args = parser.parse(argv);
   const caseDir = resolvePath(args.case_dir);
@@ -453,6 +692,15 @@ export async function main(argv) {
   const claimById = new Map(claims.filter((row) => row.claim_id).map((row) => [row.claim_id, row]));
   const personIds = new Set(persons.filter((row) => row.person_id).map((row) => row.person_id));
 
+  for (const row of persons) {
+    for (const artifactId of splitIds(field(row, 'source_artifact_ids'))) {
+      if (!artifactById.has(artifactId)) {
+        warnings.push(`${field(row, 'person_id') || '<без ID>'}: в source_artifact_ids указан ${artifactId}, `
+          + 'которого нет в реестре артефактов этого дела');
+      }
+    }
+  }
+
   const malformedArtifactGroups = new Map();
   for (const [artifactId, row] of artifactById) {
     const group = field(row, 'independence_group');
@@ -473,11 +721,53 @@ export async function main(argv) {
   for (const [claimId, row] of claimById) auditClaim(claimId, row, context);
   for (const row of relationships) auditRelationship(row, context);
 
-  // Итоговый отчёт: ссылки и статусы должны совпадать с реестрами.
+  // Итоговые отчёты: ссылки и статусы должны совпадать с реестрами.
   let markers = {};
-  const report = path.join(caseDir, 'final-report.md');
-  const htmlReport = path.join(caseDir, 'report.html');
-  if (isFile(report) || isFile(htmlReport)) {
+  const reports = []; // [имя для сообщений, вид, текст]
+  const selectedReports = new Set();
+  for (const value of args.report ?? DEFAULT_REPORTS) {
+    // Отчёт в деле называется путём от папки дела; явно указанный отчёт может лежать и вне дела.
+    let target;
+    let name;
+    let roots;
+    try {
+      const relative = caseRelative(caseDir, value);
+      target = path.join(caseDir, relative);
+      name = posix(relative);
+      roots = [caseDir];
+    } catch (error) {
+      if (!(error instanceof OutsideCase)) throw error;
+      target = path.resolve(caseDir, expandUser(value));
+      name = target;
+      roots = [];
+    }
+    const identity = process.platform === 'win32' ? target.toLowerCase() : target;
+    if (selectedReports.has(identity)) continue;
+    selectedReports.add(identity);
+    const kind = REPORT_KINDS[casefold(path.extname(target))];
+    if (!kind) {
+      errors.push(`${name}: неизвестный вид отчёта, ожидается .md или .html`);
+      continue;
+    }
+    let text;
+    try {
+      const directory = checkedDirectory(path.dirname(target), { caseRoots: roots });
+      text = boundedReportText(path.join(directory, path.basename(target)), MAX_REPORT_BYTES);
+    } catch (error) {
+      if (error?.code === 'ENOENT') text = null;
+      else {
+        const message = error?.code === 'ERR_ENCODING_INVALID_ENCODED_DATA' ? "'utf-8' codec can't decode bytes" : error.message;
+        errors.push(`${name}: не удалось безопасно прочитать отчёт (${pyExceptionName(error)}): ${message}`);
+        continue;
+      }
+    }
+    if (text === null) {
+      if (args.report) errors.push(`${name}: отчёт не найден`);
+      continue;
+    }
+    reports.push([name, kind, universalNewlines(text)]);
+  }
+  if (reports.length) {
     const knownIds = new Map(['A-', 'C-', 'R-', 'P-'].map((prefix) => [prefix, new Set()]));
     for (const [rows, name] of [[artifacts, 'artifact_id'], [claims, 'claim_id'], [relationships, 'relationship_id'], [persons, 'person_id']]) {
       for (const row of rows) {
@@ -492,44 +782,101 @@ export async function main(argv) {
     for (const row of relationships) if (row.relationship_id) statuses.set(row.relationship_id, casefold(field(row, 'status')));
     const confidences = new Map([...claimById].map(([id, row]) => [id, casefold(field(row, 'confidence'))]));
     for (const row of relationships) if (row.relationship_id) confidences.set(row.relationship_id, casefold(field(row, 'confidence')));
-    if (isFile(report)) {
-      const text = universalNewlines(decodeUtf8(fs.readFileSync(report), { sig: true }));
-      const [reportErrors, reportMarkers] = auditReport(text, knownIds, statuses);
-      errors.push(...reportErrors);
-      markers = reportMarkers;
-      warnings.push(...auditInlineStatuses(text, statuses, confidences, 'final-report.md'));
-    }
-    if (isFile(htmlReport)) {
+    // Маркеры берутся из Markdown-отчётов, а при их отсутствии — из HTML.
+    const markdownMarkers = {};
+    const htmlMarkersTotal = {};
+    const add = (total, values) => { for (const [key, value] of Object.entries(values)) total[key] = (total[key] ?? 0) + value; };
+    for (const [name, kind, text] of reports) {
+      if (kind === 'markdown') {
+        const [reportErrors, reportMarkers] = auditReport(text, knownIds, statuses, name);
+        errors.push(...reportErrors);
+        warnings.push(...auditInlineStatuses(text, statuses, confidences, name));
+        add(markdownMarkers, reportMarkers);
+        continue;
+      }
       // HTML читается только как локальный текст: скрипты, адреса и стили не исполняются.
-      let parsed = null;
+      let parsed;
       try {
-        parsed = readReportHtml(universalNewlines(decodeUtf8(fs.readFileSync(htmlReport), { sig: true })));
+        parsed = readReportHtml(text);
       } catch (error) {
-        const kind = error instanceof TypeError && error.code === 'ERR_ENCODING_INVALID_ENCODED_DATA' ? 'UnicodeDecodeError'
-          : error.code ? 'OSError' : error.name;
-        warnings.push(`report.html: не удалось прочитать текст (${kind}); сверьте отчёт средствами агента`);
+        warnings.push(`${name}: не удалось прочитать текст (${pyExceptionName(error)}); сверьте отчёт средствами агента`);
+        continue;
       }
-      if (parsed) {
-        const [htmlErrors, htmlMarkers] = auditReport(parsed.text, knownIds, statuses, 'report.html', { checkMarkdown: false });
-        errors.push(...htmlErrors);
-        warnings.push(...auditInlineStatuses(parsed.text, statuses, confidences, 'report.html'));
-        warnings.push(...auditHtmlTables(parsed.rows, statuses, confidences));
-        if (!isFile(report)) markers = htmlMarkers;
-      }
+      const [htmlErrors, htmlMarkers] = auditReport(parsed.text, knownIds, statuses, name, { checkMarkdown: false });
+      errors.push(...htmlErrors);
+      warnings.push(...auditInlineStatuses(parsed.text, statuses, confidences, name));
+      warnings.push(...auditHtmlTables(parsed.rows, statuses, confidences, name));
+      add(htmlMarkersTotal, htmlMarkers);
     }
+    if (reports.some(([, kind]) => kind === 'markdown')) markers = markdownMarkers;
+    else if (reports.some(([, kind]) => kind === 'html')) markers = htmlMarkersTotal;
   }
 
   // Журнал поисков необязателен; находка без артефакта — предупреждение.
-  let searchRows = [];
+  const searchRows = [];
   let artifactsWithoutSearchRows = null;
-  const searchLog = path.join(caseDir, 'search-log.csv');
-  if (isFile(searchLog)) {
-    const [rows, searchErrors] = readCsv(searchLog, ['search_id', 'result_status', 'artifact_ids']);
-    searchRows = rows;
-    warnings.push(...searchErrors);
+  const searchErrors = [];
+  const searchWarnings = [];
+  const searchIdParts = new Map();
+  const selectedLogs = new Set();
+  for (const value of args.search_log ?? DEFAULT_SEARCH_LOGS) {
+    let relative;
+    try {
+      relative = caseRelative(caseDir, value);
+    } catch (error) {
+      if (!(error instanceof OutsideCase)) throw error;
+      searchErrors.push(`--search-log ${error.message}`);
+      continue;
+    }
+    const name = posix(relative);
+    const file = path.join(caseDir, relative);
+    let identity;
+    try {
+      identity = fs.realpathSync.native(file);
+      if (!isInside(identity, caseDir)) {
+        searchErrors.push(`${name}: журнал поиска ведёт за пределы папки дела`);
+        continue;
+      }
+      if (!fs.statSync(identity).isFile()) {
+        searchErrors.push(`${name}: журнал поиска не является обычным файлом`);
+        continue;
+      }
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        if (args.search_log || fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) searchErrors.push(`${name}: журнал поиска не найден`);
+      } else searchErrors.push(`${name}: ошибка чтения: ${error.message}`);
+      continue;
+    }
+    const key = process.platform === 'win32' ? identity.toLowerCase() : identity;
+    if (selectedLogs.has(key)) continue;
+    selectedLogs.add(key);
+    const [partRows, partErrors] = readCsv(file, ['search_id', 'result_status', 'artifact_ids'], name);
+    // Предупреждения строк сохраняются, но неудачное чтение не доказывает пустой журнал.
+    if (partRows.length) searchWarnings.push(...partErrors);
+    else searchErrors.push(...partErrors);
+    for (const row of partRows) {
+      if (field(row, 'search_id')) {
+        if (!searchIdParts.has(row.search_id)) searchIdParts.set(row.search_id, []);
+        searchIdParts.get(row.search_id).push(name);
+      }
+    }
+    searchRows.push(...partRows);
+  }
+  errors.push(...searchErrors);
+  warnings.push(...searchWarnings);
+  for (const searchId of sortedStrings(searchIdParts.keys())) {
+    const parts = searchIdParts.get(searchId);
+    if (parts.length > 1) errors.push(`Дублирующийся ID поиска ${searchId}: ` + sortedStrings(new Set(parts)).join(', '));
+  }
+  if (selectedLogs.size) {
     const searchedArtifactIds = new Set();
     for (const row of searchRows) {
       const label = field(row, 'search_id') || '<без ID>';
+      for (const personId of splitIds(field(row, 'target_person_ids'))) {
+        if (!personIds.has(personId)) {
+          warnings.push(`${label}: в target_person_ids указан ${personId}, которого нет в реестре лиц этого дела`);
+        }
+      }
       const artifactIds = splitIds(field(row, 'artifact_ids'));
       for (const id of artifactIds) searchedArtifactIds.add(id);
       for (const artifactId of artifactIds) {
@@ -539,7 +886,9 @@ export async function main(argv) {
         warnings.push(`${label}: result_status=found, но artifact_ids пуст — находка не зарегистрирована как артефакт`);
       }
     }
-    if (!searchErrors.length) artifactsWithoutSearchRows = sortedStrings([...artifactById.keys()].filter((id) => !searchedArtifactIds.has(id)));
+    if (!searchErrors.length && !searchWarnings.length) {
+      artifactsWithoutSearchRows = sortedStrings([...artifactById.keys()].filter((id) => !searchedArtifactIds.has(id)));
+    }
   }
 
   // Сводка готовности: что ещё не снято. Не ошибки — для решения, выдавать ли отчёт.
@@ -558,9 +907,10 @@ export async function main(argv) {
     warnings,
   };
   if (artifactsWithoutSearchRows !== null) result.summary.artifacts_without_search_rows = artifactsWithoutSearchRows;
+  if (args.verify_local_files) result.summary.local_files = verifyLocalFiles(caseDir, artifacts, errors, warnings);
 
   if (args.json) process.stdout.write(dumps(result, { indent: 2 }) + '\n');
-  else printText(result, caseDir, markers);
+  else printText(result, caseDir, markers, args.verify_local_files);
 
   if (errors.length) return 1;
   return warnings.length && args.strict ? 1 : 0;

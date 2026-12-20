@@ -11,6 +11,7 @@ import {
 } from '../scripts/kinship_charts.mjs';
 import { ROOT, captureIo, tempDir } from './helpers.mjs';
 import { iterElements, parseXml } from '../scripts/xml_lite.mjs';
+import { PyValueError, checkedDirectory, privateBytes } from '../scripts/research_common.mjs';
 
 const PEOPLE = [
   ['P-1', 'Тестов Иван Петрович (пользователь)', 'living', '', ''],
@@ -80,6 +81,50 @@ test('test_cycles_are_omitted_and_visibly_qualified', async (t) => {
   assert.ok(c.chart('pedigree-landscape').includes('цикл parent-of'));
 });
 
+test('test_selected_language_covers_chart_titles_and_evidence_warnings', async (t) => {
+  const c = setup(t);
+  c.addRelation(['R-8', 'P-2', 'parent-of', 'P-1', 'contradicted']);
+  for (const [lang, title, warning] of [['en', 'Fan chart', 'records conflict'], ['ru', 'Веерная диаграмма', 'противоречащая строка']]) {
+    assert.equal(await c.runChart('--charts', 'fan', '--lang', lang, '--overwrite'), 0);
+    const text = c.chart('fan');
+    const root = parseXml(text);
+    assert.equal(root.attrs.lang, lang);
+    assert.ok(text.includes(`<title>${title}</title>`), lang);
+    assert.ok(text.includes(warning), lang);
+  }
+});
+
+test('test_explicit_trusted_custom_output_remains_supported', async (t) => {
+  const c = setup(t);
+  const custom = path.join(tempDir(t), 'exports', 'nested');
+  assert.equal(await c.runChart('--charts', 'fan', '--out', custom), 0);
+  assert.ok(fs.statSync(path.join(custom, 'fan.svg')).isFile());
+  assert.equal(await c.runChart('--charts', 'fan', '--out', custom, '--overwrite'), 0);
+});
+
+test('test_directory_link_is_rejected_before_output', (t) => {
+  const c = setup(t);
+  const target = tempDir(t);
+  const linked = path.join(c.kase, 'charts');
+  try {
+    fs.symlinkSync(target, linked, 'junction');
+  } catch {
+    t.skip('links unavailable');
+    return;
+  }
+  assert.throws(() => checkedDirectory(linked, { caseRoots: [c.kase], create: true }), PyValueError);
+  assert.deepEqual(fs.readdirSync(target), []);
+});
+
+test('test_exclusive_create_preserves_a_file_after_a_stale_preflight', (t) => {
+  const c = setup(t);
+  const directory = checkedDirectory(path.join(c.kase, 'ordinary'), { caseRoots: [c.kase], create: true });
+  const file = path.join(directory, 'fan.svg');
+  fs.writeFileSync(file, 'preserve');
+  assert.throws(() => privateBytes(file, Buffer.from('new')), (error) => error.code === 'EEXIST');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'preserve');
+});
+
 test('test_aliases_and_date_qualifications_are_not_silently_resolved', (t) => {
   const c = setup(t);
   assert.equal(yearSpan({ living_status: 'deceased', death_estimate: '1980 или 1984 (погребение?)' }), '† 1980 или 1984 (погребение?)');
@@ -130,6 +175,9 @@ test('test_new_chart_outputs_are_private_without_chmod_existing_directories', { 
   const before = fs.statSync(existing).mode & 0o777;
   assert.equal(await c.runChart('--charts', 'fan', '--out', existing), 0);
   assert.equal(fs.statSync(existing).mode & 0o777, before);
+  fs.chmodSync(path.join(existing, 'fan.svg'), 0o644);
+  assert.equal(await c.runChart('--charts', 'fan', '--out', existing, '--overwrite'), 0);
+  assert.equal(fs.statSync(path.join(existing, 'fan.svg')).mode & 0o777, 0o600);
 });
 
 test('test_descendants_keep_birth_order_for_known_years', (t) => {

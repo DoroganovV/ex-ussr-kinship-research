@@ -50,6 +50,54 @@ function folders(t) {
   return { directory, src, out: path.join(directory, 'out') };
 }
 
+describe('FrameAudit', () => {
+  const runAudit = async (folder, ...options) => {
+    const io = captureIo();
+    const code = await main([folder, '--audit-only', ...options], io);
+    return [code, io.out, io.err];
+  };
+
+  test('test_gaps_duplicates_and_unnumbered_files_are_distinct', async (t) => {
+    const folder = tempDir(t);
+    for (const name of ['0002.jpg', 'copy-0002.png', '0004.tif', 'cover.jpg', 'note.txt', '0010.jpg']) fs.writeFileSync(path.join(folder, name), '');
+    const [code, output, error] = await runAudit(folder, '--first', '1', '--last', '5');
+    assert.deepEqual([code, error], [0, '']);
+    const audit = JSON.parse(output);
+    assert.equal(audit.numbered_files, 3);
+    assert.deepEqual(audit.missing_filename_number_ranges, [[1, 1], [3, 3], [5, 5]]);
+    assert.deepEqual(audit.duplicate_filename_numbers, [{ number: 2, filenames: ['0002.jpg', 'copy-0002.png'] }]);
+    assert.deepEqual(audit.unnumbered_image_files, ['cover.jpg']);
+    assert.ok(audit.limitation.includes('no claim about archival pages'));
+  });
+
+  test('test_empty_and_large_ranges_are_compact', async (t) => {
+    const [code, output] = await runAudit(tempDir(t), '--first', '0', '--last', '1000000000');
+    assert.equal(code, 0);
+    assert.deepEqual(JSON.parse(output).missing_filename_number_ranges, [[0, 1000000000]]);
+  });
+
+  test('test_audit_does_not_open_or_write_images', async (t) => {
+    const folder = tempDir(t);
+    for (const number of [1, 2]) fs.writeFileSync(path.join(folder, `${number}.jpg`), 'not an image');
+    const [code, output] = await runAudit(folder, '--first', '1', '--last', '2');
+    assert.equal(code, 0);
+    assert.deepEqual(JSON.parse(output).missing_filename_number_ranges, []);
+    assert.ok(JSON.parse(output).limitation.includes('image contents'));
+    assert.deepEqual(fs.readdirSync(folder).sort(), ['1.jpg', '2.jpg']);
+  });
+
+  test('test_audit_requires_ordered_explicit_bounds_and_no_output_options', async (t) => {
+    const folder = tempDir(t);
+    for (const options of [['--first', '1'], ['--first', '5', '--last', '3'], ['--first', '-1', '--last', '3'],
+      ['--first', '1', '--last', '3', '--out', folder], ['--first', '1', '--last', '3', '--box', '0,0,1,1']]) {
+      const [code, output, error] = await runAudit(folder, ...options);
+      assert.equal(code, 2, String(options));
+      assert.equal(output, '');
+      assert.ok(error.includes('Error'), error);
+    }
+  });
+});
+
 describe('Montage', { skip: sharp ? false : 'sharp не установлен' }, () => {
   test('test_sheets_are_split_and_labelled_by_frame_range', async (t) => {
     const { src, out } = folders(t);
@@ -157,6 +205,28 @@ describe('Montage', { skip: sharp ? false : 'sharp не установлен' },
     await makeFrames(src, 1, true);
     assert.equal(await main([src, '--out', out, '--box', '0,0,1,1', '--prefix', '../escape-'], captureIo()), 2);
     assert.ok(!fs.existsSync(path.join(directory, 'escape-0001-0001.jpg')));
+  });
+
+  test('test_short_crop_keeps_the_complete_frame_label', async (t) => {
+    const src = tempDir(t);
+    await sharp(Buffer.alloc(2000 * 1000, 255), { raw: { width: 2000, height: 1000, channels: 1 } }).png().toFile(path.join(src, '0121.png'));
+    const bounds = [];
+    for (const [name, box] of [['tall', '0,0,1,1'], ['short', '0,0,1,0.024'], ['thinnest', '0,0,1,0.008']]) {
+      const out = path.join(src, name);
+      assert.equal(await main([src, '--out', out, '--box', box, '--width', '500'], captureIo()), 0);
+      const { data, info } = await sharp(path.join(out, 'strip-0121-0121.jpg')).greyscale().raw().toBuffer({ resolveWithObject: true });
+      // getbbox() тёмных пикселей подписи номера в полосе шириной 70.
+      let box2 = null;
+      for (let y = 0; y < info.height; y += 1) {
+        for (let x = 0; x < 70; x += 1) {
+          if (data[y * info.width + x] >= 128) continue;
+          box2 = box2 ? [Math.min(box2[0], x), Math.min(box2[1], y), Math.max(box2[2], x + 1), Math.max(box2[3], y + 1)] : [x, y, x + 1, y + 1];
+        }
+      }
+      bounds.push(box2);
+    }
+    assert.ok(bounds[0]);
+    assert.deepEqual(bounds.slice(1), [bounds[0], bounds[0]]);
   });
 
   // Поворот Pillow — против часовой стрелки; проверяем, что порт не перевернул графу.
