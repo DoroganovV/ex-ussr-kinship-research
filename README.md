@@ -8,7 +8,7 @@ Languages: [English](README.md) / [Русский](README.ru.md) / [Белару
 
 Coverage includes all 15 former Soviet republics: Russia, Ukraine, Belarus, Moldova, Estonia, Latvia, Lithuania, Georgia, Armenia, Azerbaijan, Kazakhstan, Kyrgyzstan, Tajikistan, Turkmenistan and Uzbekistan. Archives are chosen by the event's historical jurisdiction and current record custodian; a regional example does not replace local research.
 
-The skill's instructions are written in Russian, but **the agent talks to you in your language**: English, Ukrainian, Russian, Polish, German and so on. It quotes sources in their original spelling with a translation, and builds search queries in the languages of the records.
+The skill uses English instructions to save tokens. **The agent replies and writes reports in your language**, including English, Ukrainian, Russian, Polish and German. It quotes sources in their original spelling with a translation, and builds search queries in the languages of the records.
 
 ---
 
@@ -21,6 +21,7 @@ The skill's instructions are written in Russian, but **the agent talks to you in
 - **Source strategy.** Originals first, then official catalogs, indexes, published document collections, and only then trees and forums as leads.
 - **Evidence protocol.** Claims get explainable statuses, not percentages: `hypothesis`, `single-source`, `corroborated`, `strongly-corroborated`, `contradicted`, `unresolved`. Copies and mirrors of one record share an `independence_group`, so they never count as independent proof.
 - **Identity resolution.** Namesakes stay separate `person_id`s until distinguishing evidence appears: house number, parents, godparents, exact birth date or military unit.
+- **Optional SQLite snapshot.** Query a person's claims, trace supporting and contradicting records, or find unresolved links across several case folders. Edit the CSV registers and rebuild the private snapshot when needed. [Schema and SQL examples](references/register-sqlite.md).
 - **Audit script.** It checks referential integrity and flags weak corroboration before you write conclusions. An independence group counts only when a cited artifact belongs to it, so corroboration cannot be declared into existence. It also checks IDs and statuses in the working Markdown report, if present; the agent checks the delivered HTML against the registers. A summary shows what is still uncorroborated or marked illegible.
 - **Institutional requests.** Draft and, when authorized, send focused requests to archives, libraries, universities and museums using available email or official web tools. If needed, offer a supported mail integration or a ready-to-send letter. Record the outcome, avoid duplicate sends and treat replies as evidence. See [correspondence guidance](references/correspondence.md).
 - **Archive request form.** An anonymized [CANO vital-record request template](assets/cano-vital-record-request.template.docx) preserves the supplied form's layout for an editable case copy. Verify the archive's current form and submission requirements before use.
@@ -66,9 +67,9 @@ Describe the family question. The agent works from available information and con
 Keep private case data outside the skill's Git checkout. From the skill folder:
 
 ```bash
-python scripts/init_case.py --case-dir ~/kinship-cases/my-case --research-question "Who were Maria's parents?" --subject-label "Maria"
-python scripts/hash_artifact.py ~/kinship-cases/my-case/scans/marriage-1902.jpg   # SHA-256 for every saved artifact
-python scripts/audit_evidence.py --case-dir ~/kinship-cases/my-case             # check registers before the final report
+python3 scripts/init_case.py --case-dir ~/kinship-cases/my-case --research-question "Who were Maria's parents?" --subject-label "Maria"
+python3 scripts/hash_artifact.py ~/kinship-cases/my-case/scans/marriage-1902.jpg   # SHA-256 for every saved artifact
+python3 scripts/audit_evidence.py --case-dir ~/kinship-cases/my-case             # check registers before the final report
 ```
 
 `init_case.py` refuses to create a case inside the skill folder, including with
@@ -80,12 +81,35 @@ The agent prepares a complete HTML report, for example `my-case/report.html`, us
 Only when you explicitly request PDF, the agent can export the same HTML:
 
 ```bash
-python scripts/build_pdf.py --html ~/kinship-cases/my-case/report.html --out ~/kinship-cases/my-case/report.pdf
+python3 scripts/build_pdf.py --html ~/kinship-cases/my-case/report.html --out ~/kinship-cases/my-case/report.pdf
 ```
 
 This optional export needs Chrome, Chromium or Edge installed (or `CHROME_PATH`). With `--png-dir` it also renders pages to PNG for review if `pypdfium2` is available. HTML delivery needs no PDF renderer.
 
 For PDF export, use static HTML with local or embedded images. The exporter rejects active HTML and network image sources; source links remain clickable. A failed render preserves any existing output PDF.
+
+`build_pdf.py` prints its messages in English. With a Russian locale (`LANG=ru_RU.UTF-8`, or the Windows display language) they are in Russian; `KINSHIP_LANG=en` or `KINSHIP_LANG=ru` overrides the locale. Translations are in `scripts/locales/<language>.json`, keyed by the English message.
+
+### Kinship charts
+
+`kinship_charts.py` draws optional SVG charts from the case registers. Run it from the installed skill directory or use the script’s absolute path.
+
+```bash
+python3 scripts/kinship_charts.py --case-dir ~/kinship-cases/my-case --root P-0001 --lang en
+```
+
+| Option | Default | Effect |
+|---|---|---|
+| `--charts` | `all` | Comma-separated: `pedigree-landscape`, `pedigree-portrait`, `fan`, `hourglass`, `descendancy` |
+| `--generations` | `7` | Generations to draw, from 2 to 12 |
+| `--focus` | `--root` | Person at the centre of the hourglass |
+| `--descendancy-root` | `--root` | Ancestor whose descendants are listed |
+| `--href-template` | none | Link from each person box, e.g. `'#{person_id}'` or `people/{person_id}.html`; only `{person_id}`, relative paths, anchors and http(s) |
+| `--lang` | `ru` | Labels and notes in `en` or `ru`; it does not follow the locale |
+| `--out` | `<case>/charts` | Output folder, outside the skill folder; files are named `<chart>.svg` |
+| `--overwrite` | off | Replace existing SVGs. Without it a repeated run stops before writing if any target file exists |
+
+The charts are private working files and supplement the HTML report.
 
 ## Family trees in GEDCOM
 
@@ -110,24 +134,51 @@ references/
   seed-sources.md                curated starting resources with reliability classes
   field-lessons.md               practical lessons from a real case
   changelog.md                   release history
+  research-coordination.md       resuming cases, coordinating parallel work, research overhead
+  search-result-validation.md    saved searches, catalog-vs-book discrepancies, archival reference errors
+  metric-books-scans.md          reading parish register scans: transcription, register search, coverage
+  table-indexes.md               searching and grouping rows in local CSV/XLSX/JSON record tables
+  relatives-interview.md         preparing and recording interviews with relatives
   photo-search.md                finding, identifying, dating and storing photos
+  russia-records-access.md       Russian ЗАГС certificates, repression and rehabilitation files, burials
+  saint-petersburg-leningrad.md  St Petersburg, Petrograd and Leningrad: 20th-century urban routes
+  orenburg-chelyabinsk-verkhneuralsk.md  Chelyabinsk and Verkhneuralsk districts of Orenburg Governorate
+  regional-source-routes.md      historical Belarus and Ukraine, by jurisdiction and record type
+  regional-routes-mari-pavlodar-uzbekistan.md  regional routes for Mari El, Pavlodar and Uzbekistan
+  armenia-south-caucasus.md      Armenia and the South Caucasus: names, communities and archives
+  uaroots.md                     UaRoots: from catalog or index to record
   habsburg-galicia-bukovina.md   Galicia and Bukovina under the Habsburgs and after
   chechnya-deportation.md        Chechen families: 1944 deportation, special settlement, names and renamed villages
   germany-forced-labour.md       Forced labourers in Germany 1941-1945: Arolsen Archives and German civil registers
   orphans-guardianship-adoption.md  Orphans, guardianship, children's homes, FZO schools and adoption: records by period
-
   bessarabia-moldova.md          Bessarabia, Moldova, MASSR and the Dniester borderland
-  familysearch-indexes.md       targeted browser research, permitted local snapshots and coverage
-  familysearch-mcp.md           connected tools, structured reads, scoped writes and verification
-  ww1-search.md                 GWAR WWI person/locality search and source-image locators
-  gedcom.md                     portable family-tree exports with sources and evidence notes
+  lithuania-belarus.md           Roman Catholic parish and consistory routes in historical Lithuanian–Belarusian lands
+  black-sea-germans.md           Black Sea German colonies: parish books, consistory copies and indexes
+  mennonites-russian-germans.md  Russian Mennonites and Russian Germans: colonies, 1943-45 resettlement, Aussiedler, diaspora
+  familysearch-indexes.md        targeted browser research, permitted local snapshots and coverage
+  familysearch-mcp.md            connected tools, structured reads, scoped writes and verification
+  ww1-search.md                  GWAR WWI person/locality search and source-image locators
+  gedcom.md                      portable family-tree exports with sources and evidence notes
+  reporting.md                   standalone HTML layout, SVG kinship charts and optional PDF export
 assets/                          case intake, CSV registers, final report template,
-                                 photos README template, research-state template, HTML report template (report.template.html)
+                                 photos README template, research-state template, HTML report template (report.template.html),
+                                 example ЦАНО vital-record request (cano-vital-record-request.template.docx)
 scripts/                         init_case.py, hash_artifact.py, audit_evidence.py, build_pdf.py
+                                 register_add.py (append register rows with next free ID and reference checks)
+                                 build_register_db.py (optional private SQLite snapshot of case registers)
                                  familysearch.py, gwar.py, register_search.py, scan_montage.py (needs Pillow)
                                  htr_search.py (fuzzy name search in recognized page text)
+                                 table_index.py (search and group rows in local CSV/XLSX/JSON indexes)
+                                 kinship_charts.py (optional SVG charts from the registers)
+                                 coverage_checklist.py (select coverage topics with shared guidance)
+                                 find_sources.py (search the local catalogue by region or text)
+                                 coverage_view.py (review prior searches in private CSV logs)
+                                 gedcom_sources.py (list source leads in a supplied tree)
                                  check_gedcom.py (optional GEDCOM lint), and shared local analysis modules
-evals/discovery-and-logic.yaml   trigger and reasoning test cases
+scripts/locales/                 message translations (ru.json)
+scripts/ca/                      root and intermediate certificates used only by gwar.py
+evals/*.yaml                     trigger cases and reasoning/logic scenarios (discovery-and-logic.yaml and thematic files)
+evals/behavior/                  offline research exercises and reviewer rubrics
 tests/                           unit tests (python3 -m unittest discover -s tests)
 ```
 
@@ -143,7 +194,7 @@ tests/                           unit tests (python3 -m unittest discover -s tes
 
 New sources are welcome in `references/seed-sources.md`. Record verified owner, jurisdiction, collection, provenance, IDs, access, restrictions and check date where known; mark gaps instead of guessing. Keep personal data out of examples.
 
-When a readable search log is present, the audit summary lists artifact IDs without a search-log reference. Use the list to check unlinked finds. User-supplied material may appear there without any action needed.
+The default search log is optional. If an existing or explicitly selected log cannot be read, the audit returns an error. When all selected logs parse cleanly, the summary lists artifact IDs without a search-log reference. Use the list to check unlinked finds. User-supplied material may appear there without any action needed.
 
 Source-search helpers use Python's standard library and the existing case registers. Run `python3 -m unittest discover -s tests` to check local parsing, GWAR checkpoints, access failures, unresolved coverage and evidence registration against synthetic data. FamilySearch discovery and targeted viewing use the existing lawful browser session; its Python helpers analyze saved fragments. Keep private research files outside this checkout.
 

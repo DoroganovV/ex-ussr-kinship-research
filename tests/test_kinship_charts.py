@@ -11,6 +11,10 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from scripts import research_common as common
 
 from scripts.kinship_charts import (
     CHARTS, ancestor_slots, clean_label, descendant_tree, load_family, main, edge_note,
@@ -80,15 +84,26 @@ class KinshipCharts(unittest.TestCase):
         family, _ = load_family(self.case)
         self.assertEqual(ancestor_slots(family, "P-1", 5), {1: ("P-1", "root")})
         self.assertEqual(self.run_chart("--charts", "pedigree-landscape"), 0)
-        text = (self.case / "charts/pedigree-landscape.svg").read_text()
+        text = (self.case / "charts/pedigree-landscape.svg").read_text(encoding="utf-8")
         self.assertIn("больше двух родителей", text)
         self.assertNotIn("линия отца", text)
 
     def test_cycles_are_omitted_and_visibly_qualified(self):
         self.add_relation(("R-8", "P-1", "parent-of", "P-7", "single-source"))
         self.assertEqual(self.run_chart("--generations", "7", "--charts", "pedigree-landscape"), 0)
-        text = (self.case / "charts/pedigree-landscape.svg").read_text()
+        text = (self.case / "charts/pedigree-landscape.svg").read_text(encoding="utf-8")
         self.assertIn("цикл parent-of", text)
+
+    def test_selected_language_covers_chart_titles_and_evidence_warnings(self):
+        self.add_relation(("R-8", "P-2", "parent-of", "P-1", "contradicted"))
+        for lang, title, warning in (("en", "Fan chart", "records conflict"),
+                                     ("ru", "Веерная диаграмма", "противоречащая строка")):
+            with self.subTest(lang=lang):
+                self.assertEqual(self.run_chart("--charts", "fan", "--lang", lang, "--overwrite"), 0)
+                root = ET.parse(self.case / "charts/fan.svg").getroot()
+                self.assertEqual(root.get("lang"), lang)
+                self.assertEqual(root.findtext("{http://www.w3.org/2000/svg}title"), title)
+                self.assertIn(warning, " ".join(root.itertext()))
 
     def test_aliases_and_date_qualifications_are_not_silently_resolved(self):
         self.assertEqual(clean_label("Иван (Иоанн) — кандидат"), "Иван (Иоанн) — кандидат")
@@ -106,7 +121,7 @@ class KinshipCharts(unittest.TestCase):
         family, _ = load_family(self.case)
         self.assertIn("[гипотеза]", spouse_note(family, "P-1", "ru"))
         path = self.case / "relationship-register.csv"
-        with path.open(newline="") as stream:
+        with path.open(encoding="utf-8", newline="") as stream:
             rows = list(csv.DictReader(stream))
         fields = [*rows[0], "biological_legal_household"]
         for row in rows:
@@ -114,8 +129,8 @@ class KinshipCharts(unittest.TestCase):
         with path.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=fields); writer.writeheader(); writer.writerows(rows)
         self.assertEqual(self.run_chart("--charts", "pedigree-landscape,descendancy"), 0)
-        self.assertIn("parent-of: legal", (self.case / "charts/pedigree-landscape.svg").read_text())
-        self.assertIn("[гипотеза]", (self.case / "charts/descendancy.svg").read_text())
+        self.assertIn("parent-of: legal", (self.case / "charts/pedigree-landscape.svg").read_text(encoding="utf-8"))
+        self.assertIn("[гипотеза]", (self.case / "charts/descendancy.svg").read_text(encoding="utf-8"))
 
     def test_contradictory_duplicate_is_not_promoted_to_strongest_edge(self):
         self.add_relation(("R-8", "P-2", "parent-of", "P-1", "contradicted"))
@@ -125,7 +140,7 @@ class KinshipCharts(unittest.TestCase):
 
     def test_natures_do_not_cross_relationship_kinds_or_drop_alternatives(self):
         path = self.case / "relationship-register.csv"
-        with path.open(newline="") as stream:
+        with path.open(encoding="utf-8", newline="") as stream:
             rows = list(csv.DictReader(stream))
         fields = [*rows[0], "biological_legal_household"]
         for row in rows:
@@ -148,6 +163,37 @@ class KinshipCharts(unittest.TestCase):
         before = stat.S_IMODE(existing.stat().st_mode)
         self.assertEqual(self.run_chart("--charts", "fan", "--out", str(existing)), 0)
         self.assertEqual(stat.S_IMODE(existing.stat().st_mode), before)
+        (existing / "fan.svg").chmod(0o644)
+        self.assertEqual(self.run_chart("--charts", "fan", "--out", str(existing), "--overwrite"), 0)
+        self.assertEqual(stat.S_IMODE((existing / "fan.svg").stat().st_mode), 0o600)
+
+    def test_explicit_trusted_custom_output_remains_supported(self):
+        with tempfile.TemporaryDirectory() as folder:
+            custom = Path(folder) / "exports" / "nested"
+            self.assertEqual(self.run_chart("--charts", "fan", "--out", str(custom)), 0)
+            self.assertTrue((custom / "fan.svg").is_file())
+            self.assertEqual(self.run_chart("--charts", "fan", "--out", str(custom), "--overwrite"), 0)
+
+    def test_portable_fallback_keeps_normal_new_and_overwrite_outputs(self):
+        with patch.object(common.os, "supports_dir_fd", set()):
+            self.assertEqual(self.run_chart("--charts", "fan"), 0)
+            self.assertEqual(self.run_chart("--charts", "fan", "--overwrite"), 0)
+        self.assertTrue((self.case / "charts/fan.svg").is_file())
+
+    def test_directory_link_and_reparse_metadata_are_rejected_before_output(self):
+        linked = SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=0)
+        with patch.object(Path, "lstat", return_value=linked), self.assertRaises(ValueError):
+            with common.checked_directory(self.case / "charts", case_roots=(self.case.resolve(),), create=True):
+                self.fail("link metadata must be rejected before opening the directory")
+        self.assertTrue(common.is_link_stat(SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)))
+
+    def test_exclusive_create_preserves_a_file_after_a_stale_preflight(self):
+        with common.checked_directory(self.case / "ordinary", case_roots=(self.case.resolve(),), create=True) as (directory, descriptor):
+            path = directory / "fan.svg"
+            path.write_bytes(b"preserve")
+            with patch.object(common, "check_private_output", return_value=None), self.assertRaises(FileExistsError):
+                common.private_bytes(path.name if descriptor is not None else path, b"new", dir_fd=descriptor)
+            self.assertEqual(path.read_bytes(), b"preserve")
 
     def test_descendants_keep_birth_order_for_known_years(self):
         family, _ = load_family(self.case)
@@ -155,16 +201,16 @@ class KinshipCharts(unittest.TestCase):
 
     def test_all_charts_parse_and_escape_names_and_person_links(self):
         path = self.case / "person-register.csv"
-        text = path.read_text(); text = text.replace("Тестов Пётр Сидорович", "Имя <script> & пример")
+        text = path.read_text(encoding="utf-8"); text = text.replace("Тестов Пётр Сидорович", "Имя <script> & пример")
         path.write_text(text, encoding="utf-8")
         self.assertEqual(self.run_chart("--href-template", "#{person_id}", "--focus", "P-2", "--descendancy-root", "P-7"), 0)
         for name in CHARTS:
-            text = (self.case / f"charts/{name}.svg").read_text()
+            text = (self.case / f"charts/{name}.svg").read_text(encoding="utf-8")
             root = ET.fromstring(text)
             self.assertFalse(list(root.iter("{http://www.w3.org/2000/svg}script")))
             self.assertIn("&lt;script&gt;", text)
             self.assertIn("parent-of", text)
-        self.assertIn('href="#P-2"', (self.case / "charts/pedigree-landscape.svg").read_text())
+        self.assertIn('href="#P-2"', (self.case / "charts/pedigree-landscape.svg").read_text(encoding="utf-8"))
 
     def test_active_links_and_non_person_substitutions_are_rejected(self):
         for href in ("javascript:alert(1)", "data:text/html,test", "#{person_id.__class__}", "#{other}", "https://example.org/\n{person_id}"):
@@ -179,20 +225,25 @@ class KinshipCharts(unittest.TestCase):
         self.assertEqual(self.run_chart("--charts", "fan", "--overwrite"), 0)
 
     def test_symlink_and_skill_checkout_outputs_are_rejected(self):
-        out = self.case / "out"; out.mkdir()
-        target = self.case / "preserve.svg"; target.write_text("preserve")
-        (out / "fan.svg").symlink_to(target)
-        self.assertEqual(self.run_chart("--charts", "fan", "--out", str(out), "--overwrite"), 1)
-        self.assertEqual(target.read_text(), "preserve")
         repo = Path(__file__).resolve().parents[1]
         self.assertEqual(self.run_chart("--charts", "fan", "--out", str(repo / "private-chart")), 1)
         self.assertFalse((repo / "private-chart").exists())
+        out = self.case / "out"; out.mkdir()
+        target = self.case / "preserve.svg"; target.write_text("preserve", encoding="utf-8")
+        try:
+            (out / "fan.svg").symlink_to(target)
+        except (OSError, NotImplementedError) as exc:  # Windows без прав на символические ссылки
+            if os.name != "nt":
+                raise
+            self.skipTest(f"символические ссылки недоступны: {exc}")
+        self.assertEqual(self.run_chart("--charts", "fan", "--out", str(out), "--overwrite"), 1)
+        self.assertEqual(target.read_text(encoding="utf-8"), "preserve")
 
     def test_missing_people_warn_and_duplicate_ids_do_not_merge_identity(self):
         self.add_relation(("R-8", "P-MISSING", "parent-of", "P-1", "single-source"))
         family, _ = load_family(self.case)
         self.assertTrue(any("отсутствующий участник" in w for w in family.warnings))
-        with (self.case / "person-register.csv").open("a", newline="") as stream:
+        with (self.case / "person-register.csv").open("a", encoding="utf-8", newline="") as stream:
             csv.writer(stream).writerow(PEOPLE[0])
         with self.assertRaises(SystemExit):
             load_family(self.case)
